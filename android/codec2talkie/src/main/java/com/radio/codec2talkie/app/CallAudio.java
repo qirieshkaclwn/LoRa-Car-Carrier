@@ -16,8 +16,8 @@ import java.util.Arrays;
 
 final class CallAudio {
     private static final String TAG = "LoRaCallAudio";
-    private static final int QUEUE_FRAMES = 40;
-    private static final int PLAYBACK_PRIME_MS = 300;
+    private static final int QUEUE_FRAMES = 52;
+    private static final int PLAYBACK_PRIME_MS = 650;
     private static final int FRAMES_PER_PACKET = 13;
     private static final int LOW_FRAME_BITS = 18;
     private static final int LOW_FRAME_BYTES = 3;
@@ -27,8 +27,8 @@ final class CallAudio {
     private static final int AUDIO_HIGH_CUTOFF_HZ = 3400;
     private final AudioRecord microphone;
     private final AudioTrack speaker;
-    private final long tx = Codec2.create(Codec2.CODEC2_MODE_700C);
-    private final long rx = Codec2.create(Codec2.CODEC2_MODE_700C);
+    private final long tx = Codec2.create(Codec2.CODEC2_MODE_1300);
+    private final long rx = Codec2.create(Codec2.CODEC2_MODE_1300);
     private final long txLow = Codec2.create(Codec2.CODEC2_MODE_450);
     private final long rxLow = Codec2.create(Codec2.CODEC2_MODE_450);
     private final int frameSize = Codec2.getBitsSize(tx);
@@ -45,6 +45,11 @@ final class CallAudio {
     private int outputOffset;
     private boolean active;
     private long playbackNotBefore;
+    private short[] testPcm;
+    private boolean testMode;
+    private long testStartedAt;
+    private int testProducedSamples;
+    private int testPosition;
     private int capturedFrames;
     private int decodedFrames;
     private int writtenSamples;
@@ -57,16 +62,25 @@ final class CallAudio {
         this.speaker = speaker;
     }
 
+    void setTestAudio(short[] samples) {
+        testPcm = samples == null ? null : samples.clone();
+        testMode = testPcm != null && testPcm.length >= pcm.length;
+        if (!testMode) testPcm = null;
+    }
+
     void start() {
         if (active) return;
-        if (AcousticEchoCanceler.isAvailable()) {
+        if (!testMode && AcousticEchoCanceler.isAvailable()) {
             echoCanceler = AcousticEchoCanceler.create(microphone.getAudioSessionId());
             if (echoCanceler != null) echoCanceler.setEnabled(true);
         }
         speaker.play();
-        microphone.startRecording();
+        if (!testMode) microphone.startRecording();
         active = true;
         capturedFrames = decodedFrames = writtenSamples = inputPeak = outputPeak = 0;
+        testStartedAt = 0;
+        testProducedSamples = 0;
+        testPosition = 0;
     }
 
     void stop() {
@@ -92,7 +106,21 @@ final class CallAudio {
     }
 
     void tick() {
-        if (microphone.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+        if (testMode) {
+            long now = SystemClock.elapsedRealtime();
+            if (testStartedAt == 0) testStartedAt = now;
+            int targetSamples = (int)((now - testStartedAt) * VOICE_SAMPLE_RATE / 1000L);
+            while (testProducedSamples + pcm.length <= targetSamples) {
+                if (testPosition + pcm.length > testPcm.length) testPosition = 0;
+                System.arraycopy(testPcm, testPosition, pcm, 0, pcm.length);
+                testPosition += pcm.length;
+                testProducedSamples += pcm.length;
+                for (short sample : pcm) inputPeak = Math.max(inputPeak, Math.abs(sample));
+                capturedFrames++;
+                if (captured.size() == QUEUE_FRAMES) captured.removeFirst();
+                captured.addLast(pcm.clone());
+            }
+        } else if (microphone.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
             int count = microphone.read(input, inputSize, input.length - inputSize, AudioRecord.READ_NON_BLOCKING);
             if (count > 0) inputSize += count;
             if (inputSize == input.length) {

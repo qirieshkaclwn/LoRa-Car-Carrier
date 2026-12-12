@@ -40,7 +40,7 @@ public final class CallLink {
     private static final int METRICS_INTERVAL_MS = 5000;
     private static final int DISCOVERY_MS = 2200;
     private static final int LINK_TIMEOUT_MS = 4500;
-    static final int MAX_VOICE = 52;
+    static final int MAX_VOICE = 96;
     private static final byte[] EMPTY = new byte[0];
 
     private final Wire wire;

@@ -15,6 +15,7 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -44,9 +45,11 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.preference.PreferenceManager;
 
 import com.radio.codec2talkie.app.AppMessage;
+import com.radio.codec2talkie.app.AudioFileDecoder;
 import com.radio.codec2talkie.app.AppService;
 import com.radio.codec2talkie.app.CallLink;
 import com.radio.codec2talkie.app.CallKeyStore;
+import com.radio.codec2talkie.app.TestAudioSource;
 import com.radio.codec2talkie.connect.BleConnectActivity;
 import com.radio.codec2talkie.settings.PreferenceKeys;
 import com.radio.codec2talkie.transport.TransportFactory;
@@ -77,6 +80,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     private Button connect;
     private Button keyButton;
     private Button settingsButton;
+    private Button testButton;
     private boolean starting;
     private TextView radioState;
     private TextView deviceName;
@@ -146,6 +150,11 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
                 setDeviceName(result.getData().getStringExtra("name"));
                 showState(getString(R.string.loracar_connecting), ADVISE);
                 startSession(true);
+            });
+
+    private final androidx.activity.result.ActivityResultLauncher<String[]> testAudioPicker =
+            registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
+                if (uri != null) loadTestAudio(uri);
             });
 
     @Override
@@ -366,6 +375,12 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         settingsButton.setText(R.string.loracar_settings);
         settingsButton.setOnClickListener(view -> showLinkSettingsDialog());
         add(connection, settingsButton, 4, dp(48));
+        testButton = new Button(this);
+        testButton.setAllCaps(false);
+        testButton.setTextColor(TEXT);
+        testButton.setBackgroundTintList(ColorStateList.valueOf(SURFACE));
+        testButton.setOnClickListener(view -> showTestAudioDialog());
+        add(connection, testButton, 4, dp(48));
 
         View space = new View(this);
         page.addView(space, new LinearLayout.LayoutParams(1, dp(20), 1f));
@@ -418,6 +433,10 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         keyButton.setText(CallKeyStore.hasKey(this) ? R.string.loracar_key_ready : R.string.loracar_key_title);
         settingsButton.setEnabled(!starting && !stopping && !inChannel
                 && (service == null || !AppService.isRunning));
+        testButton.setEnabled(!starting && !stopping && !inChannel
+                && (service == null || !AppService.isRunning));
+        testButton.setText(TestAudioSource.hasAudio()
+                ? R.string.loracar_test_audio_enabled : R.string.loracar_test_audio);
         connect.setEnabled(!starting && !stopping && !inChannel && (service == null || AppService.isRunning));
         connect.setText(service != null && AppService.isRunning
                 ? R.string.loracar_disconnect : R.string.loracar_connect);
@@ -637,6 +656,46 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         } catch (NumberFormatException invalid) {
             return fallback;
         }
+    }
+
+    private void showTestAudioDialog() {
+        if (starting || AppService.isRunning) return;
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(R.string.loracar_test_audio_title)
+                .setMessage(TestAudioSource.hasAudio()
+                        ? getString(R.string.loracar_test_audio_selected, TestAudioSource.name())
+                        : getString(R.string.loracar_test_audio_help))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.loracar_test_audio_choose,
+                        (dialog, which) -> testAudioPicker.launch(new String[]{"audio/*"}));
+        if (TestAudioSource.hasAudio()) {
+            builder.setNeutralButton(R.string.loracar_test_audio_disable, (dialog, which) -> {
+                TestAudioSource.clear();
+                updateControls();
+            });
+        }
+        builder.show();
+    }
+
+    private void loadTestAudio(Uri uri) {
+        Toast.makeText(this, R.string.loracar_test_audio_loading, Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                short[] pcm = AudioFileDecoder.decode(getApplicationContext(), uri);
+                if (pcm.length < 320) throw new IOException("Audio is too short");
+                String name = uri.getLastPathSegment();
+                TestAudioSource.set(pcm, name == null ? "MP3" : name);
+                int seconds = pcm.length / 8000;
+                runOnUiThread(() -> {
+                    updateControls();
+                    Toast.makeText(this, getString(R.string.loracar_test_audio_ready, seconds),
+                            Toast.LENGTH_LONG).show();
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> Toast.makeText(this,
+                        R.string.loracar_test_audio_failed, Toast.LENGTH_LONG).show());
+            }
+        }, "loracar-test-audio").start();
     }
 
     private void setDeviceName(String value) {

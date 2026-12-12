@@ -43,10 +43,10 @@ public class EncryptedCallPacketsTest {
     public void rejectsOversizedPlaintext() throws Exception {
         EncryptedCallPackets sender = new EncryptedCallPackets(new byte[32]);
         try {
-            sender.seal(new byte[101]);
+            sender.seal(new byte[153]);
             fail("Expected oversized packet to be rejected");
         } catch (IllegalArgumentException expected) {
-            // Expected: 128-byte radio limit minus 12-byte nonce and 16-byte tag.
+            // Expected: 180-byte radio limit minus 12-byte nonce and 16-byte tag.
         }
     }
 }

@@ -18,7 +18,7 @@ final class EncryptedCallPackets {
     private static final byte[] CONTEXT = "LoRa Car call v2".getBytes(StandardCharsets.US_ASCII);
     private static final int NONCE_SIZE = 12;
     private static final int TAG_SIZE = 16;
-    private static final int MAX_PACKET = 128;
+    private static final int MAX_PACKET = 180;
     private static final int RECENT_NONCES = 2048;
 
     private final SecretKeySpec key;

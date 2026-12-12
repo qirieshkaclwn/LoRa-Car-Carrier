@@ -195,7 +195,7 @@ public class AppWorker extends Thread {
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                         .build())
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes((callLink == null ? 10 : 2) * _audioPlayerMinBufferSize)
+                .setBufferSizeInBytes((callLink == null ? 10 : 8) * _audioPlayerMinBufferSize)
                 .build();
 
         if (callLink != null && android.os.Build.VERSION.SDK_INT >= 31
@@ -747,6 +747,7 @@ public class AppWorker extends Thread {
             _protocol.initialize(_transport, _context, _protocolCallback);
             if (callLink != null) {
                 callAudio = new CallAudio(_systemAudioRecorder, _systemAudioPlayer);
+                if (TestAudioSource.hasAudio()) callAudio.setTestAudio(TestAudioSource.copyPcm());
             } else {
                 _systemAudioPlayer.play();
                 _recordAudioBuffer = new short[AUDIO_RESAMPLE_COEFFICIENT * _protocol.getPcmAudioRecordBufferSize()];

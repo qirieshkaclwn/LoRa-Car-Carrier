@@ -20,7 +20,7 @@
     <string name="loracar_channel_join">Войти в канал</string>
     <string name="loracar_channel_leave">Выйти из канала</string>
     <string name="loracar_channel_waiting">В канале · ожидание собеседника</string>
-    <string name="loracar_channel_active">Собеседник в канале · 700 бит/с</string>
+    <string name="loracar_channel_active">Собеседник в канале · 1300 бит/с</string>
     <string name="loracar_channel_active_low">Собеседник в канале · 450 бит/с</string>
     <string name="loracar_channel_measuring">Замер канала…</string>
     <string name="loracar_channel_rates">Приём %1$d · передача %2$d бит/с</string>
@@ -46,6 +46,16 @@
     <string name="loracar_settings_note">Допустимый диапазон: 430–440 МГц. Плата применит частоту, SF и мощность при следующем подключении.</string>
     <string name="loracar_settings_invalid_frequency">Введи частоту от 430 до 440 МГц</string>
     <string name="loracar_settings_saved">Настройки связи сохранены</string>
-    <string name="loracar_config_summary">%1$s МГц · SF%2$d · %3$d dBm · Codec2 700C</string>
+    <string name="loracar_config_summary">%1$s МГц · SF%2$d · %3$d dBm · Codec2 1300</string>
     <string name="loracar_version">v%1$s</string>
+    <string name="loracar_test_audio">Тест MP3</string>
+    <string name="loracar_test_audio_enabled">Тест MP3 включён</string>
+    <string name="loracar_test_audio_title">Тестовый звук</string>
+    <string name="loracar_test_audio_help">Выбери локальный MP3 или другой аудиофайл. В канале телефон будет циклически передавать его вместо микрофона — удобно проверить разборчивость связи.</string>
+    <string name="loracar_test_audio_selected">Выбран файл: %1$s. При входе в канал он будет передаваться циклически.</string>
+    <string name="loracar_test_audio_choose">Выбрать MP3</string>
+    <string name="loracar_test_audio_disable">Выключить тест</string>
+    <string name="loracar_test_audio_loading">Декодирую аудиофайл…</string>
+    <string name="loracar_test_audio_ready">Тест готов: %1$d с аудио. Войди в канал.</string>
+    <string name="loracar_test_audio_failed">Не удалось декодировать аудиофайл</string>
 </resources>

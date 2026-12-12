@@ -29,7 +29,7 @@ HEADER = struct.Struct(">IQIB")
 MAGIC = 0x4C524302
 INVITE, ACCEPT, END, POLL, REPLY, CHALLENGE, PROOF = range(1, 8)
 POLL_LOW, REPLY_LOW = 8, 9
-MAX_VOICE = 52
+MAX_VOICE = 96
 
 
 def kiss(payload):
@@ -161,8 +161,8 @@ class EchoCall:
             print("Собеседник подключился. Идёт проверка звука.", flush=True)
         elif kind in (POLL, POLL_LOW) and self.accepted and sequence > self.last_sequence:
             low = kind == POLL_LOW
-            frames = len(body) * 8 // 18 if low else len(body) // 4
-            if frames > 13 or len(body) != ((frames * 18 + 7) // 8 if low else frames * 4):
+            frames = len(body) * 8 // 18 if low else len(body) // 7
+            if frames > 13 or len(body) != ((frames * 18 + 7) // 8 if low else frames * 7):
                 return False
             self.last_sequence = sequence
             now = asyncio.get_running_loop().time()
@@ -179,7 +179,7 @@ class EchoCall:
                 await asyncio.sleep(0.52)
                 return True
             if self.previous_mode != low:
-                print(f"Кодек: {'450' if low else '700C'}.", flush=True)
+                print(f"Кодек: {'450' if low else '1300'}.", flush=True)
             reply = (self.test_voice_low if low else self.test_voice) or (
                     self.previous_voice if self.previous_mode == low else b"")
             self.previous_mode = low
@@ -198,8 +198,8 @@ class EchoCall:
 
 async def main(args):
     test_voice = args.test_voice.read_bytes() if args.test_voice else b""
-    if args.test_voice and (not test_voice or len(test_voice) % 4 or len(test_voice) > MAX_VOICE):
-        raise SystemExit("Тестовый файл должен содержать от 1 до 13 кадров Codec2 700C по 4 байта")
+    if args.test_voice and (not test_voice or len(test_voice) % 7 or len(test_voice) > MAX_VOICE):
+        raise SystemExit("Тестовый файл должен содержать от 1 до 13 кадров Codec2 1300 по 7 байт")
     test_voice_low = b""
     if args.test_voice_low:
         raw_low = args.test_voice_low.read_bytes()
@@ -268,7 +268,7 @@ if __name__ == "__main__":
     parser.add_argument("device", help="имя LoRaCar или BLE-адрес платы для ПК")
     parser.add_argument("--probe", action="store_true", help="проверить BLE без радиопередачи")
     parser.add_argument("--key-stdin", action="store_true", help="прочитать ключ из стандартного ввода")
-    parser.add_argument("--test-voice", type=Path, help="передавать тестовые кадры Codec2 700C")
+    parser.add_argument("--test-voice", type=Path, help="передавать тестовые кадры Codec2 1300")
     parser.add_argument("--test-voice-low", type=Path, help="передавать тестовые кадры Codec2 450")
     parser.add_argument("--drop-replies", type=int, default=0, help="пропустить заданное число первых ответов для проверки понижения битрейта")
     parser.add_argument("--leave-after", type=float, help="выйти из канала через заданное число секунд")
