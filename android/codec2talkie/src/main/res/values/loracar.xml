@@ -36,4 +36,16 @@
     <string name="loracar_key_save">Сохранить</string>
     <string name="loracar_key_invalid">Нужен ключ из 43 символов, созданный в LoRa Car</string>
     <string name="loracar_key_unavailable">Не удалось открыть или сохранить ключ</string>
+    <string name="loracar_settings">Настройки связи</string>
+    <string name="loracar_settings_title">Настройки связи</string>
+    <string name="loracar_settings_help">Настройки радиосвязи должны совпадать на обоих телефонах и обеих платах. После сохранения заново подключи плату.</string>
+    <string name="loracar_settings_frequency">Частота, МГц</string>
+    <string name="loracar_settings_sf">Spreading factor</string>
+    <string name="loracar_settings_power">Мощность передачи</string>
+    <string name="loracar_settings_audio_source">Источник микрофона</string>
+    <string name="loracar_settings_audio_destination">Аудиовыход</string>
+    <string name="loracar_settings_note">Допустимый диапазон: 430–440 МГц. Плата применит частоту, SF и мощность при следующем подключении.</string>
+    <string name="loracar_settings_invalid_frequency">Введи частоту от 430 до 440 МГц</string>
+    <string name="loracar_settings_saved">Настройки связи сохранены</string>
+    <string name="loracar_config_summary">%1$s МГц · SF%2$d · %3$d dBm · Codec2 700C</string>
 </resources>

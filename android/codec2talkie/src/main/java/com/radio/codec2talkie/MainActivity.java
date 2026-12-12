@@ -22,12 +22,15 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.Messenger;
 import android.os.PersistableBundle;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -74,6 +77,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     private CallLink.State callState = CallLink.State.IDLE;
     private Button connect;
     private Button keyButton;
+    private Button settingsButton;
     private boolean starting;
     private TextView radioState;
     private TextView deviceName;
@@ -140,22 +144,39 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
 
     private void seedProfile() {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
-        prefs.edit()
-                .putString(PreferenceKeys.PORTS_TYPE, "BLE")
-                .putString(PreferenceKeys.CODEC_TYPE, "Codec2")
-                .putString(PreferenceKeys.CODEC2_MODE, "MODE_700C=8")
-                .putString(PreferenceKeys.CODEC2_TX_FRAME_MAX_SIZE, "24")
-                .putString(PreferenceKeys.APP_AUDIO_SOURCE, "7")
-                .putString(PreferenceKeys.APP_AUDIO_DESTINATION, "2")
-                .putString(PreferenceKeys.APRS_LOCATION_SOURCE, "manual")
-                .putBoolean(PreferenceKeys.APRS_ENABLED, false)
-                .putBoolean(PreferenceKeys.KISS_ENABLED, true)
-                .putBoolean(PreferenceKeys.KISS_EXTENSIONS_ENABLED, true)
-                .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_FREQUENCY, "433920000")
-                .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_POWER, "17")
-                .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_SF, "7")
-                .putBoolean(PreferenceKeys.APP_NO_CPU_SLEEP, true)
-                .apply();
+        SharedPreferences.Editor editor = prefs.edit();
+        seedString(prefs, editor, PreferenceKeys.PORTS_TYPE, "BLE");
+        seedString(prefs, editor, PreferenceKeys.CODEC_TYPE, "Codec2");
+        seedString(prefs, editor, PreferenceKeys.CODEC2_MODE, "MODE_700C=8");
+        seedString(prefs, editor, PreferenceKeys.CODEC2_TX_FRAME_MAX_SIZE, "24");
+        seedString(prefs, editor, PreferenceKeys.APP_AUDIO_SOURCE, "7");
+        seedString(prefs, editor, PreferenceKeys.APP_AUDIO_DESTINATION, "2");
+        seedString(prefs, editor, PreferenceKeys.APRS_LOCATION_SOURCE, "manual");
+        seedBoolean(prefs, editor, PreferenceKeys.APRS_ENABLED, false);
+        seedBoolean(prefs, editor, PreferenceKeys.KISS_ENABLED, true);
+        seedBoolean(prefs, editor, PreferenceKeys.KISS_EXTENSIONS_ENABLED, true);
+        seedString(prefs, editor, PreferenceKeys.KISS_EXTENSIONS_RADIO_MOD, "0");
+        seedString(prefs, editor, PreferenceKeys.KISS_EXTENSIONS_RADIO_FREQUENCY, "433920000");
+        seedString(prefs, editor, PreferenceKeys.KISS_EXTENSIONS_RADIO_FREQUENCY_TX, "433920000");
+        seedBoolean(prefs, editor, PreferenceKeys.KISS_EXTENSIONS_RADIO_SPLIT_FREQ, false);
+        seedString(prefs, editor, PreferenceKeys.KISS_EXTENSIONS_RADIO_BANDWIDTH, "125000");
+        seedString(prefs, editor, PreferenceKeys.KISS_EXTENSIONS_RADIO_POWER, "17");
+        seedString(prefs, editor, PreferenceKeys.KISS_EXTENSIONS_RADIO_SF, "7");
+        seedString(prefs, editor, PreferenceKeys.KISS_EXTENSIONS_RADIO_CR, "5");
+        seedString(prefs, editor, PreferenceKeys.KISS_EXTENSIONS_RADIO_SYNC, "12");
+        seedBoolean(prefs, editor, PreferenceKeys.KISS_EXTENSIONS_RADIO_CRC, true);
+        seedBoolean(prefs, editor, PreferenceKeys.APP_NO_CPU_SLEEP, true);
+        editor.apply();
+    }
+
+    private void seedString(SharedPreferences prefs, SharedPreferences.Editor editor,
+                            String key, String value) {
+        if (!prefs.contains(key)) editor.putString(key, value);
+    }
+
+    private void seedBoolean(SharedPreferences prefs, SharedPreferences.Editor editor,
+                             String key, boolean value) {
+        if (!prefs.contains(key)) editor.putBoolean(key, value);
     }
 
     private List<String> requiredPermissions() {
@@ -253,7 +274,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         service = null;
         stopService(new Intent(this, AppService.class));
         deviceName.setText(R.string.loracar_no_device);
-        signal.setText(R.string.loracar_config);
+        signal.setText(radioSummary());
         showState(getString(R.string.loracar_disconnected), MUTED);
         updateControls();
     }
@@ -313,6 +334,13 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         keyButton.setBackgroundTintList(ColorStateList.valueOf(SURFACE));
         keyButton.setOnClickListener(view -> showKeyDialog());
         add(connection, keyButton, 4, dp(48));
+        settingsButton = new Button(this);
+        settingsButton.setAllCaps(false);
+        settingsButton.setTextColor(TEXT);
+        settingsButton.setBackgroundTintList(ColorStateList.valueOf(SURFACE));
+        settingsButton.setText(R.string.loracar_settings);
+        settingsButton.setOnClickListener(view -> showLinkSettingsDialog());
+        add(connection, settingsButton, 4, dp(48));
 
         View space = new View(this);
         page.addView(space, new LinearLayout.LayoutParams(1, dp(20), 1f));
@@ -335,7 +363,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         });
         add(page, decline, 12, dp(52));
 
-        signal = label(getString(R.string.loracar_config), 14, MUTED, false);
+        signal = label(radioSummary(), 14, MUTED, false);
         signal.setGravity(Gravity.CENTER);
         add(page, signal, 22, -2);
         setContentView(scroll);
@@ -377,6 +405,8 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         decline.setVisibility(incoming ? View.VISIBLE : View.GONE);
         keyButton.setEnabled(!starting && service == null && !AppService.isRunning);
         keyButton.setText(CallKeyStore.hasKey(this) ? R.string.loracar_key_ready : R.string.loracar_key_title);
+        settingsButton.setEnabled(!starting && !stopping && !inCall && !incoming
+                && (service == null || !AppService.isRunning));
         connect.setEnabled(!starting && !stopping && !inCall && !incoming && (service == null || AppService.isRunning));
         connect.setText(service != null && AppService.isRunning
                 ? R.string.loracar_disconnect : R.string.loracar_connect);
@@ -454,6 +484,148 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         }));
         dialog.show();
         if (dialog.getWindow() != null) dialog.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+    }
+
+    private String radioSummary() {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
+        long frequency = parseLong(prefs.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_FREQUENCY,
+                "433920000"), 433920000L);
+        int sf = (int)parseLong(prefs.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_SF, "7"), 7);
+        int power = (int)parseLong(prefs.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_POWER, "17"), 17);
+        return getString(R.string.loracar_config_summary,
+                String.format(Locale.getDefault(), "%.3f", frequency / 1_000_000.0), sf, power);
+    }
+
+    private void updateSettingsSummary() {
+        if (signal != null) signal.setText(radioSummary());
+    }
+
+    private void showLinkSettingsDialog() {
+        if (starting || AppService.isRunning) return;
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(this);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout body = column();
+        int side = dp(20);
+        body.setPadding(side, 0, side, dp(8));
+        scroll.addView(body);
+
+        body.addView(label(getString(R.string.loracar_settings_help), 14, MUTED, false));
+
+        TextView frequencyLabel = label(getString(R.string.loracar_settings_frequency), 14, TEXT, true);
+        add(body, frequencyLabel, 16, -2);
+        EditText frequency = new EditText(this);
+        frequency.setSingleLine(true);
+        frequency.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        long frequencyHz = parseLong(prefs.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_FREQUENCY,
+                "433920000"), 433920000L);
+        frequency.setText(String.format(Locale.US, "%.3f", frequencyHz / 1_000_000.0));
+        body.addView(frequency);
+
+        TextView sfLabel = label(getString(R.string.loracar_settings_sf), 14, TEXT, true);
+        add(body, sfLabel, 16, -2);
+        String[] sfEntries = {"SF7", "SF8"};
+        String[] sfValues = {"7", "8"};
+        Spinner sf = spinner(sfEntries,
+                indexOf(sfValues, prefs.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_SF, "7"), 0));
+        body.addView(sf);
+
+        TextView powerLabel = label(getString(R.string.loracar_settings_power), 14, TEXT, true);
+        add(body, powerLabel, 16, -2);
+        String[] powerEntries = new String[16];
+        String[] powerValues = new String[16];
+        for (int i = 0; i < powerEntries.length; i++) {
+            int value = i + 2;
+            powerEntries[i] = value + " dBm";
+            powerValues[i] = Integer.toString(value);
+        }
+        Spinner power = spinner(powerEntries,
+                indexOf(powerValues, prefs.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_POWER, "17"), 15));
+        body.addView(power);
+
+        TextView sourceLabel = label(getString(R.string.loracar_settings_audio_source), 14, TEXT, true);
+        add(body, sourceLabel, 16, -2);
+        String[] sourceEntries = getResources().getStringArray(R.array.ports_sound_modem_audio_source_entries);
+        String[] sourceValues = getResources().getStringArray(R.array.ports_sound_modem_audio_source_values);
+        Spinner source = spinner(sourceEntries,
+                indexOf(sourceValues, prefs.getString(PreferenceKeys.APP_AUDIO_SOURCE, "7"), 4));
+        body.addView(source);
+
+        TextView destinationLabel = label(getString(R.string.loracar_settings_audio_destination), 14, TEXT, true);
+        add(body, destinationLabel, 16, -2);
+        String[] destinationEntries = getResources().getStringArray(R.array.ports_sound_modem_audio_destination_entries);
+        String[] destinationValues = getResources().getStringArray(R.array.ports_sound_modem_audio_destination_values);
+        Spinner destination = spinner(destinationEntries,
+                indexOf(destinationValues, prefs.getString(PreferenceKeys.APP_AUDIO_DESTINATION, "2"), 1));
+        body.addView(destination);
+
+        body.addView(label(getString(R.string.loracar_settings_note), 13, MUTED, false));
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.loracar_settings_title)
+                .setView(scroll)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.loracar_key_save, null)
+                .create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(view -> {
+                    long hz;
+                    try {
+                        String value = frequency.getText().toString().trim().replace(',', '.');
+                        hz = Math.round(Double.parseDouble(value) * 1_000_000.0);
+                    } catch (NumberFormatException invalid) {
+                        frequency.setError(getString(R.string.loracar_settings_invalid_frequency));
+                        return;
+                    }
+                    if (hz < 430000000L || hz > 440000000L) {
+                        frequency.setError(getString(R.string.loracar_settings_invalid_frequency));
+                        return;
+                    }
+                    prefs.edit()
+                            .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_FREQUENCY, Long.toString(hz))
+                            .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_FREQUENCY_TX, Long.toString(hz))
+                            .putBoolean(PreferenceKeys.KISS_EXTENSIONS_RADIO_SPLIT_FREQ, false)
+                            .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_MOD, "0")
+                            .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_BANDWIDTH, "125000")
+                            .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_POWER,
+                                    powerValues[power.getSelectedItemPosition()])
+                            .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_SF,
+                                    sfValues[sf.getSelectedItemPosition()])
+                            .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_CR, "5")
+                            .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_SYNC, "12")
+                            .putBoolean(PreferenceKeys.KISS_EXTENSIONS_RADIO_CRC, true)
+                            .putString(PreferenceKeys.APP_AUDIO_SOURCE,
+                                    sourceValues[source.getSelectedItemPosition()])
+                            .putString(PreferenceKeys.APP_AUDIO_DESTINATION,
+                                    destinationValues[destination.getSelectedItemPosition()])
+                            .apply();
+                    updateSettingsSummary();
+                    dialog.dismiss();
+                    Toast.makeText(this, R.string.loracar_settings_saved, Toast.LENGTH_SHORT).show();
+                }));
+        dialog.show();
+    }
+
+    private Spinner spinner(String[] entries, int selection) {
+        Spinner spinner = new Spinner(this);
+        spinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item, entries));
+        spinner.setSelection(selection);
+        return spinner;
+    }
+
+    private int indexOf(String[] values, String value, int fallback) {
+        for (int i = 0; i < values.length; i++) {
+            if (values[i].equals(value)) return i;
+        }
+        return fallback;
+    }
+
+    private long parseLong(String value, long fallback) {
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException invalid) {
+            return fallback;
+        }
     }
 
     private void setDeviceName(String value) {

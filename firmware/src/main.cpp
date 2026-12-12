@@ -93,6 +93,8 @@ struct {
   uint32_t oldChunks = 0;
 } stats;
 
+void status();
+
 uint16_t handleOf(uint32_t session) {
   return static_cast<uint16_t>(session);
 }
@@ -355,19 +357,64 @@ void serviceRadio() {
                 static_cast<unsigned long>(stats.rx), static_cast<unsigned>(size), rssi, snr);
 }
 
+bool applyKissProfile(const uint8_t* data, size_t size) {
+  if (size != 34) {
+    Serial.println("KISS radio profile rejected: wrong size");
+    return false;
+  }
+  const uint32_t frequencyRx = kiss::readU32(data);
+  const uint32_t frequencyTx = kiss::readU32(data + 4);
+  const uint8_t modulation = data[8];
+  const uint16_t power = kiss::readU16(data + 9);
+  const uint32_t bandwidth = kiss::readU32(data + 11);
+  const uint16_t spreadingFactor = kiss::readU16(data + 15);
+  const uint16_t codingRate = kiss::readU16(data + 17);
+  const uint16_t syncWord = kiss::readU16(data + 19);
+  const uint8_t crc = data[21];
+
+  if (frequencyRx != frequencyTx || modulation != 0 || bandwidth != BandwidthHz ||
+      codingRate != CodingRate || syncWord != SyncWord || crc != 1) {
+    Serial.println("KISS radio profile rejected: unsupported modulation parameters");
+    return false;
+  }
+  if (frequencyRx < 430000000 || frequencyRx > 440000000 ||
+      power < 2 || power > 17 ||
+      (spreadingFactor != 7 && spreadingFactor != 8)) {
+    Serial.println("KISS radio profile rejected: frequency/power/SF out of range");
+    return false;
+  }
+  if (radioState == RadioState::Transmit) {
+    Serial.println("KISS radio profile rejected: radio busy");
+    return false;
+  }
+
+  Profile candidate = profile;
+  candidate.frequencyHz = frequencyRx;
+  candidate.powerDbm = static_cast<int8_t>(power);
+  candidate.spreadingFactor = static_cast<uint8_t>(spreadingFactor);
+  if (candidate.frequencyHz == profile.frequencyHz &&
+      candidate.powerDbm == profile.powerDbm &&
+      candidate.spreadingFactor == profile.spreadingFactor) {
+    Serial.println("KISS radio parameters match");
+    return true;
+  }
+  if (!validProfile(candidate) || !configureRadio(candidate) || !saveProfile(candidate)) {
+    Serial.println("KISS radio profile apply failed; previous profile restored");
+    configureRadio(profile);
+    return false;
+  }
+
+  profile = candidate;
+  Serial.println("KISS radio profile applied");
+  status();
+  return true;
+}
+
 void handleKiss(const kiss::Frame& frame) {
   if (frame.command == kiss::Data && frame.size > 0) {
     startTransmit(frame.data, frame.size);
   } else if (CFG_KISS_EXTENSIONS && frame.command == kiss::SetHardware) {
-    const uint8_t* data = frame.data;
-    const bool match = frame.size == 34 && kiss::readU32(data) == profile.frequencyHz &&
-        kiss::readU32(data + 4) == profile.frequencyHz && data[8] == 0 &&
-        kiss::readU16(data + 9) == profile.powerDbm && kiss::readU32(data + 11) == BandwidthHz &&
-        kiss::readU16(data + 15) == profile.spreadingFactor &&
-        kiss::readU16(data + 17) == CodingRate && kiss::readU16(data + 19) == SyncWord &&
-        data[21] == 1;
-    Serial.println(match ? "KISS radio parameters match" :
-                           "KISS radio parameters differ; USB profile retained");
+    applyKissProfile(frame.data, frame.size);
   }
 }
 
