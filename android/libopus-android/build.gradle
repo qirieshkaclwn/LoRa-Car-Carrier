@@ -1,0 +1,96 @@
+apply plugin: 'com.android.library'
+
+buildscript {
+    repositories {
+        mavenCentral()
+    }
+
+    dependencies {
+    }
+}
+
+android {
+    android.ndkVersion "27.2.12479018"
+    compileSdkVersion 35
+    namespace "com.radio.opus"
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+
+    defaultConfig {
+        minSdkVersion 23
+        targetSdkVersion 35
+        testInstrumentationRunner "android.support.test.runner.AndroidJUnitRunner"
+        externalNativeBuild {
+            cmake {
+            }
+        }
+        ndk {
+            abiFilters = []
+            abiFilters.addAll(rootProject.ext.ABI_FILTERS.split(';').collect{it as String})
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    externalNativeBuild {
+        cmake {
+            path "src/main/cpp/CMakeLists.txt"
+            version "3.22.1"
+        }
+    }
+}
+
+tasks.configureEach { task ->
+    if (task.name.contains('externalNativeBuildRelease') || task.name.contains("externalNativeBuildDebug")) {
+        task.dependsOn compileOpus
+    } else if (task.name.contains('buildCMakeDebug') || task.name.contains("buildCMakeRelease") || task.name.contains("buildCMakeRelWithDebInfo")) {
+        task.dependsOn compileOpus
+    }
+}
+
+tasks.register('compileOpus') {
+    doFirst {
+        for (String abi : rootProject.ext.ABI_FILTERS.split(";")) {
+            project.file("build/opus_build_android_" + abi).mkdirs()
+            project.file("build/imported-lib/" + abi).mkdirs()
+        }
+    }
+
+    doLast {
+        for (String abi : rootProject.ext.ABI_FILTERS.split(";")) {
+            System.out.println("Handle abi " + abi)
+            exec {
+                workingDir "$projectDir/build/opus_build_android_" + abi
+                commandLine "cmake", "$projectDir/src/opus",
+                        "-DOPUS_BUILD_SHARED_LIBRARY=true",
+                        "-DCMAKE_TOOLCHAIN_FILE=" + android.ndkDirectory + "/build/cmake/android.toolchain.cmake",
+                        "-DANDROID_NATIVE_API_LEVEL=23", "-DANDROID_ABI=" + abi,
+                        "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON", "-DANDROID_STL=c++_shared", "-DOPUS_DISABLE_INTRINSICS=true"
+            }
+
+            exec {
+                workingDir "$projectDir/build/opus_build_android_" + abi
+                commandLine "cmake", "--build", ".", "--target", "opus", "--parallel", "4"
+            }
+
+            copy {
+                from "$projectDir/build/opus_build_android_" + abi + "/libopus.so"
+                into "$projectDir/build/imported-lib/" + abi
+            }
+        }
+    }
+}
+
+dependencies {
+    implementation fileTree(dir: 'libs', include: ['*.jar'])
+    implementation 'com.android.support:support-annotations:28.0.0'
+    testImplementation 'junit:junit:4.13.2'
+    androidTestImplementation 'com.android.support.test:runner:1.0.2'
+    androidTestImplementation 'com.android.support.test.espresso:espresso-core:3.0.2'
+}

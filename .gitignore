@@ -1,0 +1,24 @@
+# Local Android and PlatformIO outputs and signing credentials
+.gradle/
+.cxx/
+build/
+dist/
+.pio/
+local.properties
+buildconfig.local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+*.bin
+
+# Local KiCad state and generated bundles
+*.kicad_prl
+*.lck
+*.zip
+
+# Workshop photographs
+p.jpg

@@ -1,0 +1,71 @@
+(footprint "J3"
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(layer "F.Cu")
+	(property "Reference" "J3"
+		(at 0 -2.1 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "d4f0cd40-8fd4-4727-acc9-9f867a673802")
+		(effects
+			(font
+				(size 0.85 0.85)
+				(thickness 0.14)
+			)
+		)
+	)
+	(property "Value" "5V wire input"
+		(at 0 2 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "0ed5dd2f-b30d-409b-96fb-cdd5160d42de")
+		(effects
+			(font
+				(size 0.85 0.85)
+				(thickness 0.14)
+			)
+		)
+	)
+	(property "Datasheet" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "858c279a-a24b-40b4-af9c-012b98d4b714")
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+		)
+	)
+	(property "Description" ""
+		(at 0 0 0)
+		(layer "F.Fab")
+		(hide yes)
+		(uuid "47f17221-b804-4c76-9332-50cf9c45eede")
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+		)
+	)
+	(attr through_hole)
+	(duplicate_pad_numbers_are_jumpers no)
+	(pad "1" thru_hole circle
+		(at 0 0)
+		(size 2.64 2.64)
+		(drill 1)
+		(layers "*.Cu" "B.Mask")
+		(remove_unused_layers no)
+		(uuid "cf05c876-fd37-43e4-8c79-ec127eed24f5")
+	)
+	(pad "2" thru_hole circle
+		(at 4 0)
+		(size 2.64 2.64)
+		(drill 1)
+		(layers "*.Cu" "B.Mask")
+		(remove_unused_layers no)
+		(uuid "d27100fd-dbb4-4e5a-9015-5c69f1e3b7ee")
+	)
+	(embedded_fonts no)
+)

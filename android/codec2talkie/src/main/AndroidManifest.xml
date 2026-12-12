@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+
+    <uses-feature android:name="android.hardware.bluetooth_le"
+        android:required="true" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@drawable/ic_loracar"
+        android:label="@string/app_name"
+        android:roundIcon="@drawable/ic_loracar"
+        android:supportsRtl="true"
+        android:theme="@style/AppTheme">
+        <service android:name=".app.AppService"
+            android:exported="false" android:foregroundServiceType="connectedDevice|microphone"/>
+        <activity
+            android:exported="false"
+            android:name=".connect.UsbConnectActivity"
+            android:configChanges="orientation|screenSize" />
+        <activity
+            android:exported="false"
+            android:name=".connect.TcpIpConnectActivity"
+            android:configChanges="orientation|screenSize" />
+        <activity
+            android:exported="false"
+            android:name=".connect.BluetoothConnectActivity"
+            android:configChanges="orientation|screenSize"/>
+        <activity
+            android:exported="false"
+            android:name=".connect.BleConnectActivity"
+            android:configChanges="orientation|screenSize"/>
+        <activity
+            android:exported="false"
+            android:name=".settings.BluetoothSettingsActivity"
+            android:configChanges="orientation|screenSize" />
+        <activity
+            android:exported="false"
+            android:name=".settings.AprsSymbolSelectionActivity"
+            android:configChanges="orientation|screenSize" />
+        <activity
+            android:exported="false"
+            android:name=".recorder.RecorderActivity"
+            android:configChanges="orientation|screenSize" />
+        <activity
+            android:exported="false"
+            android:name=".storage.message.MessageItemActivity"
+            android:configChanges="orientation|screenSize" />
+        <activity
+            android:exported="true"
+            android:name=".MainActivity" android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize">
+            <intent-filter>
+                <category android:name="android.intent.category.LAUNCHER" />
+                <action android:name="android.intent.action.MAIN" />
+            </intent-filter>
+        </activity>
+        <activity
+            android:name=".settings.SettingsActivity"
+            android:configChanges="orientation|screenSize" />
+    </application>
+</manifest>

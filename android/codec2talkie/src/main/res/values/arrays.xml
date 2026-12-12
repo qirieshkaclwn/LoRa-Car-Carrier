@@ -1,0 +1,651 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="aprs_location_source_summary">Select location source</string-array>
+
+    <string-array name="usb_serial_num">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+    </string-array>
+
+    <string-array name="usb_serial_speed">
+        <item>1200</item>
+        <item>2400</item>
+        <item>4800</item>
+        <item>9600</item>
+        <item>19200</item>
+        <item>38400</item>
+        <item>57600</item>
+        <item>115200</item>
+    </string-array>
+
+    <string-array name="codec_type_modes">
+        <item>Codec2</item>
+        <item>OPUS</item>
+    </string-array>
+
+    <string-array name="codec2_modes">
+        <item>MODE_450=10</item>
+        <item>MODE_700C=8</item>
+        <item>MODE_1200=5</item>
+        <item>MODE_1300=4</item>
+        <item>MODE_1400=3</item>
+        <item>MODE_1600=2</item>
+        <item>MODE_2400=1</item>
+        <item>MODE_3200=0</item>
+    </string-array>
+
+    <string-array name="opus_frame_size">
+        <item>2.5</item>
+        <item>5</item>
+        <item>10</item>
+        <item>20</item>
+        <item>40</item>
+        <item>60</item>
+        <item>80</item>
+        <item>100</item>
+        <item>120</item>
+    </string-array>
+
+    <string-array name="opus_complexity_value">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+        <item>5</item>
+        <item>6</item>
+        <item>7</item>
+        <item>8</item>
+        <item>9</item>
+        <item>10</item>
+    </string-array>
+
+    <string-array name="lora_bandwidths">
+        <item>7800</item>
+        <item>10400</item>
+        <item>15600</item>
+        <item>20800</item>
+        <item>31250</item>
+        <item>41700</item>
+        <item>62500</item>
+        <item>125000</item>
+        <item>250000</item>
+        <item>500000</item>
+    </string-array>
+
+    <string-array name="lora_spreading_factors">
+        <item>7</item>
+        <item>8</item>
+        <item>9</item>
+        <item>10</item>
+        <item>11</item>
+        <item>12</item>
+    </string-array>
+
+    <string-array name="lora_coding_rates">
+        <item>5</item>
+        <item>6</item>
+        <item>7</item>
+        <item>8</item>
+    </string-array>
+
+    <string-array name="usb_data_bits">
+        <item>5</item>
+        <item>6</item>
+        <item>7</item>
+        <item>8</item>
+    </string-array>
+
+    <string-array name="usb_stop_bits_entries">
+        <item>STOPBITS_1</item>
+        <item>STOPBITS_1_5</item>
+        <item>STOPBITS_2</item>
+    </string-array>
+
+    <string-array name="usb_stop_bits_values">
+        <item>1</item>
+        <item>3</item>
+        <item>2</item>
+    </string-array>
+
+    <string-array name="usb_parity_entries">
+        <item>PARITY_NONE</item>
+        <item>PARITY_ODD</item>
+        <item>PARITY_EVEN</item>
+        <item>PARITY_MARK</item>
+        <item>PARITY_SPACE</item>
+    </string-array>
+
+    <string-array name="usb_parity_values">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+    </string-array>
+
+    <string-array name="aprs_location_source">
+        <item>Smartbeaconing&#8482; position</item>
+        <item>Periodic GPS position</item>
+        <item>Manual position</item>
+    </string-array>
+
+    <string-array name="aprs_location_source_values">
+        <item>smart</item>
+        <item>periodic</item>
+        <item>manual</item>
+    </string-array>
+
+    <string-array name="aprs_privacy_position_ambiguity_entries">
+        <item>Off (DD°MM.mm\')</item>
+        <item>1 (DD°MM.m\')</item>
+        <item>2 (DD°MM\')</item>
+        <item>3 (DD°Mx\')</item>
+        <item>4 (DD°)</item>
+    </string-array>
+
+    <string-array name="aprs_privacy_position_ambiguity_values">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+    </string-array>
+
+    <string-array name="aprs_location_packet_format_labels">
+        <item>Uncompressed</item>
+        <item>Compressed</item>
+        <item>Mic-E</item>
+    </string-array>
+
+    <string-array name="aprs_location_packet_format_values">
+        <item>uncompressed</item>
+        <item>compressed</item>
+        <item>mic_e</item>
+    </string-array>
+
+    <string-array name="aprs_location_mice_message_type_labels">
+        <item>Off Duty</item>
+        <item>En Route</item>
+        <item>In Service</item>
+        <item>Returning</item>
+        <item>Committed</item>
+        <item>Special</item>
+        <item>Priority</item>
+        <item>Custom 0</item>
+        <item>Custom 1</item>
+        <item>Custom 2</item>
+        <item>Custom 3</item>
+        <item>Custom 4</item>
+        <item>Custom 5</item>
+        <item>Custom 6</item>
+        <item>Emergency</item>
+    </string-array>
+
+    <string-array name="aprs_location_mice_message_type_values">
+        <item>off_duty</item>
+        <item>en_route</item>
+        <item>in_service</item>
+        <item>returning</item>
+        <item>committed</item>
+        <item>special</item>
+        <item>priority</item>
+        <item>custom_0</item>
+        <item>custom_1</item>
+        <item>custom_2</item>
+        <item>custom_3</item>
+        <item>custom_4</item>
+        <item>custom_5</item>
+        <item>custom_6</item>
+        <item>emergency</item>
+    </string-array>
+
+    <string-array name="aprs_location_mice_digipath_labels">
+        <item>Use AX.25 path</item>
+        <item>WIDE1-1</item>
+        <item>WIDE2-2</item>
+        <item>WIDE3-3</item>
+        <item>WIDE4-4</item>
+        <item>WIDE5-5</item>
+        <item>WIDE6-6</item>
+        <item>WIDE7-7</item>
+        <item>North path</item>
+        <item>South path</item>
+        <item>East path</item>
+        <item>West path</item>
+        <item>North path + WIDE</item>
+        <item>South path + WIDE</item>
+        <item>East path + WIDE</item>
+        <item>West path + WIDE</item>
+    </string-array>
+
+    <string-array name="aprs_location_mice_digipath_values">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+        <item>5</item>
+        <item>6</item>
+        <item>7</item>
+        <item>8</item>
+        <item>9</item>
+        <item>10</item>
+        <item>11</item>
+        <item>12</item>
+        <item>13</item>
+        <item>14</item>
+        <item>15</item>
+    </string-array>
+
+    <string-array name="aprs_ssid_labels">
+        <item>(none) Primary [no icon]</item>
+        <item>1: Additional [ambulance]</item>
+        <item>2: Additional [bus]</item>
+        <item>3: Additional [fire truck]</item>
+        <item>4: Additional [bicycle]</item>
+        <item>5: Other, D-Star, DMR, … [yacht]</item>
+        <item>6: Satellite [helicopter]</item>
+        <item>7: Handheld [small aircraft]</item>
+        <item>8: Boat/ship [boat]</item>
+        <item>9: Mobile [car]</item>
+        <item>10: APRS-S [motorcycle]</item>
+        <item>11: Balloon, aircraft, spacecraft, drone [balloon]</item>
+        <item>12: APRStt, DTMF [jeep]</item>
+        <item>13: Weather [recreational vehicle]</item>
+        <item>14: Freight vehicle [truck]</item>
+        <item>15: Additional [van]</item>
+    </string-array>
+
+    <string-array name="aprs_ssid_values">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+        <item>5</item>
+        <item>6</item>
+        <item>7</item>
+        <item>8</item>
+        <item>9</item>
+        <item>10</item>
+        <item>11</item>
+        <item>12</item>
+        <item>13</item>
+        <item>14</item>
+        <item>15</item>
+    </string-array>
+
+    <string-array name="aprs_symbol_labels">
+        <item>Bicycle</item>
+        <item>Car</item>
+        <item>House</item>
+        <item>House HF</item>
+        <item>House Yagi</item>
+        <item>IOTA</item>
+        <item>Jeep</item>
+        <item>Jogger</item>
+        <item>Phone</item>>
+        <item>Plane</item>
+        <item>Power boat</item>
+        <item>Truck</item>
+        <item>Van</item>
+        <item>Yacht</item>
+    </string-array>
+
+    <string-array name="aprs_symbol_values">
+        <item>/b</item>
+        <item>/\></item>
+        <item>/-</item>
+        <item>\\-</item>
+        <item>/y</item>
+        <item>/i</item>
+        <item>/j</item>
+        <item>/[</item>
+        <item>/$</item>>
+        <item>/\'</item>
+        <item>/s</item>
+        <item>/k</item>
+        <item>/v</item>
+        <item>/y</item>
+    </string-array>
+
+    <string-array name="radio_mod_entries">
+        <item>LoRa</item>
+        <item>FSK</item>
+    </string-array>
+
+    <string-array name="radio_mod_values">
+        <item>0</item>
+        <item>1</item>
+    </string-array>
+
+    <string-array name="fsk_rx_bw_entries">
+        <item>4800 Hz</item>
+        <item>5800 Hz</item>
+        <item>7300 Hz</item>
+        <item>9700 Hz</item>
+        <item>11700 Hz</item>
+        <item>14600 Hz</item>
+        <item>19500 Hz</item>
+        <item>23400 Hz</item>
+        <item>29300 Hz</item>
+        <item>39000 Hz</item>
+        <item>46900 Hz</item>
+        <item>58600 Hz</item>
+        <item>78200 Hz</item>
+        <item>93800 Hz</item>
+        <item>117300 Hz</item>
+        <item>156200 Hz</item>
+        <item>187200 Hz</item>
+        <item>234300 Hz</item>
+        <item>312000 Hz</item>
+        <item>373000 Hz</item>
+        <item>467000 Hz</item>
+    </string-array>
+
+    <string-array name="fsk_rx_bw_values">
+        <item>4800</item>
+        <item>5800</item>
+        <item>7300</item>
+        <item>9700</item>
+        <item>11700</item>
+        <item>14600</item>
+        <item>19500</item>
+        <item>23400</item>
+        <item>29300</item>
+        <item>39000</item>
+        <item>46900</item>
+        <item>58600</item>
+        <item>78200</item>
+        <item>93800</item>
+        <item>117300</item>
+        <item>156200</item>
+        <item>187200</item>
+        <item>234300</item>
+        <item>312000</item>
+        <item>373000</item>
+        <item>467000</item>
+    </string-array>
+
+    <string-array name="lora_power_entries">
+        <item>-9 dBm</item>
+        <item>-8 dBm</item>
+        <item>-7 dBm</item>
+        <item>-6 dBm</item>
+        <item>-5 dBm</item>
+        <item>-4 dBm</item>
+        <item>-3 dBm</item>
+        <item>-2 dBm</item>
+        <item>-1 dBm</item>
+        <item>0 dBm</item>
+        <item>1 dBm</item>
+        <item>2 dBm</item>
+        <item>3 dBm</item>
+        <item>4 dBm</item>
+        <item>5 dBm</item>
+        <item>6 dBm</item>
+        <item>7 dBm</item>
+        <item>8 dBm</item>
+        <item>9 dBm</item>
+        <item>10 dBm</item>
+        <item>11 dBm</item>
+        <item>12 dBm</item>
+        <item>13 dBm</item>
+        <item>14 dBm</item>
+        <item>15 dBm</item>
+        <item>16 dBm</item>
+        <item>17 dBm</item>
+        <item>18 dBm</item>
+        <item>19 dBm</item>
+        <item>20 dBm</item>
+        <item>21 dBm</item>
+        <item>22 dBm</item>
+    </string-array>
+
+    <string-array name="lora_power_values">
+        <item>-9</item>
+        <item>-8</item>
+        <item>-7</item>
+        <item>-6</item>
+        <item>-5</item>
+        <item>-4</item>
+        <item>-3</item>
+        <item>-2</item>
+        <item>-1</item>
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+        <item>5</item>
+        <item>6</item>
+        <item>7</item>
+        <item>8</item>
+        <item>9</item>
+        <item>10</item>
+        <item>11</item>
+        <item>12</item>
+        <item>13</item>
+        <item>14</item>
+        <item>15</item>
+        <item>16</item>
+        <item>17</item>
+        <item>18</item>
+        <item>19</item>
+        <item>20</item>
+        <item>21</item>
+        <item>22</item>
+    </string-array>
+
+    <string-array name="ports_sound_modem_type_entries">
+        <item>FSK 300 (1600/1800, TX only)</item>
+        <item>AFSK 1200 (1200/2200)</item>
+        <item>FreeDV 1600</item>
+        <item>FreeDV 2400A</item>
+        <item>FreeDV 2400B</item>
+        <item>FreeDV 800XA</item>
+        <item>FreeDV 700C</item>
+        <item>FreeDV 700D</item>
+        <item>FreeDV 700E</item>
+        <!--item>FreeDV 2020</item>
+        <item>FreeDV 2020B</item>
+        <item>FreeDV 2020C</item-->
+    </string-array>
+
+    <string-array name="ports_sound_modem_type_values">
+        <item>300</item>
+        <item>1200</item>
+        <item>F0</item>
+        <item>F3</item>
+        <item>F4</item>
+        <item>F5</item>
+        <item>F6</item>
+        <item>F7</item>
+        <item>F13</item>
+        <!--item>F8</item>
+        <item>F16</item>
+        <item>F17</item-->
+    </string-array>
+
+    <string-array name="ports_type_labels">
+        <item>Loopback</item>
+        <item>Bluetooth</item>
+        <item>Bluetooth LE (BLE)</item>
+        <item>TCP/IP</item>
+        <item>USB serial</item>
+        <item>Sound modem</item>
+    </string-array>
+
+    <string-array name="ports_type_values">
+        <item>LOOPBACK</item>
+        <item>BLUETOOTH</item>
+        <item>BLE</item>
+        <item>TCP_IP</item>
+        <item>USB</item>
+        <item>SOUND_MODEM</item>
+    </string-array>
+
+    <string-array name="ports_sound_modem_rig_entries">
+        <item>Do not use rig control</item>
+        <item>Use phone torch</item>
+        <item>Yaesu FT-817/818/MCHF</item>
+        <item>ICOM IC-7000</item>
+        <item>ICOM IC-7100</item>
+        <item>ICOM IC-7200</item>
+        <item>ICOM IC-7300</item>
+        <item>Xiegu X6100</item>
+    </string-array>
+
+    <string-array name="ports_sound_modem_rig_values">
+        <item>Disabled</item>
+        <item>PhoneTorch</item>
+        <item>Ft817</item>
+        <item>Ic7000</item>
+        <item>Ic7100</item>
+        <item>Ic7200</item>
+        <item>Ic7300</item>
+        <item>X6100</item>
+    </string-array>
+
+    <string-array name="ports_sound_modem_gain_entries">
+        <item>-4 db</item>
+        <item>-3 db</item>
+        <item>-2 db</item>
+        <item>-1 db</item>
+        <item>+0 db</item>
+        <item>+1 db</item>
+        <item>+2 db</item>
+        <item>+3 db</item>
+        <item>+4 db</item>
+        <item>+5 db</item>
+        <item>+6 db</item>
+        <item>+7 db</item>
+        <item>+8 db</item>
+        <item>+9 db</item>
+        <item>+10 db</item>
+        <item>+11 db</item>
+        <item>+12 db</item>
+    </string-array>
+
+    <string-array name="ports_sound_modem_gain_values">
+        <item>398</item>
+        <item>501</item>
+        <item>630</item>
+        <item>794</item>
+        <item>1000</item>
+        <item>1258</item>
+        <item>1584</item>
+        <item>1995</item>
+        <item>2511</item>
+        <item>3162</item>
+        <item>3981</item>
+        <item>5011</item>
+        <item>6309</item>
+        <item>7943</item>
+        <item>10000</item>
+        <item>12589</item>
+        <item>15848</item>
+    </string-array>
+
+    <string-array name="ports_sound_modem_freedv_squelch_snr_entries">
+        <item>-5 db</item>
+        <item>-4 db</item>
+        <item>-3 db</item>
+        <item>-2 db</item>
+        <item>-1 db</item>
+        <item>+0 db</item>
+        <item>+1 db</item>
+        <item>+2 db</item>
+        <item>+3 db</item>
+        <item>+4 db</item>
+        <item>+5 db</item>
+    </string-array>
+
+    <string-array name="ports_sound_modem_freedv_squelch_snr_values">
+        <item>-5.0</item>
+        <item>-4.0</item>
+        <item>-3.0</item>
+        <item>-2.0</item>
+        <item>-1.0</item>
+        <item>0.0</item>
+        <item>1.0</item>
+        <item>2.0</item>
+        <item>3.0</item>
+        <item>4.0</item>
+        <item>5.0</item>
+    </string-array>
+
+    <string-array name="ports_sound_modem_freedv_data_mode_entries">
+        <item>DATAC1 980bps</item>
+        <item>DATAC3 321bps</item>
+        <item>DATAC4 87bps</item>
+    </string-array>
+
+    <string-array name="ports_sound_modem_freedv_data_mode_values">
+        <item>10</item>
+        <item>12</item>
+        <item>18</item>
+    </string-array>
+
+    <string-array name="ports_sound_modem_audio_source_entries">
+        <item>Default</item>
+        <item>Microphone</item>
+        <item>Camcoder</item>
+        <item>Voice recognition</item>
+        <item>Voice communication</item>
+    </string-array>
+
+    <string-array name="ports_sound_modem_audio_source_values">
+        <item>0</item>
+        <item>1</item>
+        <item>5</item>
+        <item>6</item>
+        <item>7</item>
+    </string-array>
+
+    <string-array name="ports_sound_modem_audio_destination_entries">
+        <item>Media</item>
+        <item>Voice</item>
+        <item>Alarm</item>
+        <item>Notifications</item>
+        <item>Ringtone</item>
+    </string-array>
+
+    <string-array name="ports_sound_modem_audio_destination_values">
+        <item>1</item>
+        <item>2</item>
+        <item>4</item>
+        <item>5</item>
+        <item>6</item>
+    </string-array>
+
+    <string-array name="kiss_cipher_type_values">
+        <item>Disabled</item>
+        <item>Aes128Simple</item>
+        <item>Aes256Hmac</item>
+        <item>ChaChaPoly</item>
+    </string-array>
+
+    <string-array name="kiss_cipher_type_entries">
+        <item>Do not use</item>
+        <item>AES128 NOHMAC (Android 8+)</item>
+        <item>AES256 HMAC (Android 8+)</item>
+        <item>ChaCha Poly1305 (Android 9+)</item>
+    </string-array>
+
+    <string-array name="app_theme_entries">
+        <item>Use system</item>
+        <item>Light</item>
+        <item>Dark</item>
+    </string-array>
+
+    <string-array name="app_theme_values">
+        <item>system</item>
+        <item>light</item>
+        <item>dark</item>
+    </string-array>
+
+</resources>
