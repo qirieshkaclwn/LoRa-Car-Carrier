@@ -24,9 +24,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 SERVICE = "00000001-ba2a-46c9-ae49-01b0961f68bb"
 WRITE = "00000002-ba2a-46c9-ae49-01b0961f68bb"
 NOTIFY = "00000003-ba2a-46c9-ae49-01b0961f68bb"
-CONTEXT = b"LoRa Car call v2"
+CONTEXT = b"LoRa Car call v3"
 HEADER = struct.Struct(">IQIB")
-MAGIC = 0x4C524302
+MAGIC = 0x4C524303
 INVITE, ACCEPT, END, POLL, REPLY, CHALLENGE, PROOF = range(1, 8)
 POLL_LOW, REPLY_LOW = 8, 9
 MAX_VOICE = 96

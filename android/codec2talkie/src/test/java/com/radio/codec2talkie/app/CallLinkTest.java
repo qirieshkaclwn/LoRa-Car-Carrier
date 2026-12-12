@@ -164,7 +164,7 @@ public class CallLinkTest {
     }
 
     private static byte[] reply(long token, int id, int type, byte[] payload) {
-        return ByteBuffer.allocate(17 + payload.length).putInt(0x4c524302)
+        return ByteBuffer.allocate(17 + payload.length).putInt(0x4c524303)
                 .putLong(token).putInt(id).put((byte) type).put(payload).array();
     }
 }

@@ -23,6 +23,8 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.Messenger;
 import android.os.PersistableBundle;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -54,6 +56,7 @@ import com.radio.codec2talkie.connect.BleConnectActivity;
 import com.radio.codec2talkie.settings.PreferenceKeys;
 import com.radio.codec2talkie.transport.TransportFactory;
 
+import java.io.File;
 import java.io.IOException;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
@@ -86,6 +89,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     private TextView deviceName;
     private TextView signal;
     private TextView channelMetrics;
+    private TextToSpeech testTts;
 
     private final Handler handler = new Handler(Looper.getMainLooper(), message -> {
         if (isDestroyed()) return true;
@@ -150,11 +154,6 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
                 setDeviceName(result.getData().getStringExtra("name"));
                 showState(getString(R.string.loracar_connecting), ADVISE);
                 startSession(true);
-            });
-
-    private final androidx.activity.result.ActivityResultLauncher<String[]> testAudioPicker =
-            registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
-                if (uri != null) loadTestAudio(uri);
             });
 
     @Override
@@ -319,6 +318,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     @Override
     protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
+        stopTestTts();
         if (bound) unbindService(this);
         super.onDestroy();
     }
@@ -667,7 +667,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
                         : getString(R.string.loracar_test_audio_help))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.loracar_test_audio_choose,
-                        (dialog, which) -> testAudioPicker.launch(new String[]{"audio/*"}));
+                        (dialog, which) -> synthesizeTestVoice());
         if (TestAudioSource.hasAudio()) {
             builder.setNeutralButton(R.string.loracar_test_audio_disable, (dialog, which) -> {
                 TestAudioSource.clear();
@@ -677,15 +677,61 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         builder.show();
     }
 
-    private void loadTestAudio(Uri uri) {
+    private void synthesizeTestVoice() {
+        stopTestTts();
         Toast.makeText(this, R.string.loracar_test_audio_loading, Toast.LENGTH_SHORT).show();
+        testTts = new TextToSpeech(this, status -> {
+            if (status != TextToSpeech.SUCCESS || testTts == null) {
+                runOnUiThread(() -> Toast.makeText(this, R.string.loracar_test_audio_failed,
+                        Toast.LENGTH_LONG).show());
+                stopTestTts();
+                return;
+            }
+            int available = testTts.setLanguage(new Locale("ru", "RU"));
+            if (available == TextToSpeech.LANG_MISSING_DATA
+                    || available == TextToSpeech.LANG_NOT_SUPPORTED) {
+                runOnUiThread(() -> Toast.makeText(this, R.string.loracar_test_audio_no_voice,
+                        Toast.LENGTH_LONG).show());
+                stopTestTts();
+                return;
+            }
+            File output = new File(getCacheDir(), "loracar_test_voice.wav");
+            if (output.exists() && !output.delete()) {
+                runOnUiThread(() -> Toast.makeText(this, R.string.loracar_test_audio_failed,
+                        Toast.LENGTH_LONG).show());
+                stopTestTts();
+                return;
+            }
+            testTts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                @Override public void onStart(String utteranceId) {}
+
+                @Override public void onDone(String utteranceId) {
+                    decodeTestVoice(output);
+                }
+
+                @Override public void onError(String utteranceId) {
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                            R.string.loracar_test_audio_failed, Toast.LENGTH_LONG).show());
+                    stopTestTts();
+                }
+            });
+            int result = testTts.synthesizeToFile(getString(R.string.loracar_test_audio_phrase),
+                    new Bundle(), output, "loracar-test-voice");
+            if (result != TextToSpeech.SUCCESS) {
+                runOnUiThread(() -> Toast.makeText(this, R.string.loracar_test_audio_failed,
+                        Toast.LENGTH_LONG).show());
+                stopTestTts();
+            }
+        });
+    }
+
+    private void decodeTestVoice(File source) {
         new Thread(() -> {
             try {
-                short[] pcm = AudioFileDecoder.decode(getApplicationContext(), uri);
+                short[] pcm = AudioFileDecoder.decode(getApplicationContext(), Uri.fromFile(source));
                 if (pcm.length < 320) throw new IOException("Audio is too short");
-                String name = uri.getLastPathSegment();
-                TestAudioSource.set(pcm, name == null ? "MP3" : name);
-                int seconds = pcm.length / 8000;
+                TestAudioSource.set(pcm, getString(R.string.loracar_test_audio_name));
+                int seconds = Math.max(1, pcm.length / 8000);
                 runOnUiThread(() -> {
                     updateControls();
                     Toast.makeText(this, getString(R.string.loracar_test_audio_ready, seconds),
@@ -694,8 +740,20 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
             } catch (Exception error) {
                 runOnUiThread(() -> Toast.makeText(this,
                         R.string.loracar_test_audio_failed, Toast.LENGTH_LONG).show());
+            } finally {
+                if (source.exists()) source.delete();
+                stopTestTts();
             }
-        }, "loracar-test-audio").start();
+        }, "loracar-test-voice").start();
+    }
+
+    private void stopTestTts() {
+        TextToSpeech current = testTts;
+        testTts = null;
+        if (current != null) {
+            current.stop();
+            current.shutdown();
+        }
     }
 
     private void setDeviceName(String value) {

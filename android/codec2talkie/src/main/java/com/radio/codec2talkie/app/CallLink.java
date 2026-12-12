@@ -25,7 +25,7 @@ public final class CallLink {
         void stateChanged(State state);
     }
 
-    private static final int MAGIC = 0x4c524302; // LRC v2
+    private static final int MAGIC = 0x4c524303; // LRC v3
     private static final int HEADER = 17;
     private static final int INVITE = 1, ACCEPT = 2, END = 3, POLL = 4, REPLY = 5, CHALLENGE = 6, PROOF = 7;
     private static final int POLL_LOW = 8, REPLY_LOW = 9;

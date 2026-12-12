@@ -15,7 +15,7 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 final class EncryptedCallPackets {
-    private static final byte[] CONTEXT = "LoRa Car call v2".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] CONTEXT = "LoRa Car call v3".getBytes(StandardCharsets.US_ASCII);
     private static final int NONCE_SIZE = 12;
     private static final int TAG_SIZE = 16;
     private static final int MAX_PACKET = 180;
