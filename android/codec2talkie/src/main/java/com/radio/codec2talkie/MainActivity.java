@@ -55,7 +55,9 @@ import com.radio.codec2talkie.settings.PreferenceKeys;
 import com.radio.codec2talkie.transport.TransportFactory;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -674,21 +676,17 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     }
 
     private void loadTestMusic() {
-        File folder = getExternalFilesDir(null);
-        File source = folder == null ? null : new File(folder, "test-music.mp3");
-        if (source == null || !source.isFile()) {
-            String path = folder == null ? "Android/data/ru.qirieshka.loracar/files"
-                    : folder.getAbsolutePath();
-            Toast.makeText(this, getString(R.string.loracar_test_audio_missing, path),
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
         Toast.makeText(this, R.string.loracar_test_audio_loading, Toast.LENGTH_SHORT).show();
         new Thread(() -> {
-            try {
-                short[] pcm = AudioFileDecoder.decode(getApplicationContext(), Uri.fromFile(source));
+            File cached = new File(getCacheDir(), "test-music.mp3");
+            try (InputStream input = getAssets().open("test-music.mp3");
+                 FileOutputStream output = new FileOutputStream(cached)) {
+                byte[] buffer = new byte[16 * 1024];
+                int count;
+                while ((count = input.read(buffer)) > 0) output.write(buffer, 0, count);
+                short[] pcm = AudioFileDecoder.decode(getApplicationContext(), Uri.fromFile(cached));
                 if (pcm.length < 320) throw new IOException("Audio is too short");
-                TestAudioSource.set(pcm, source.getName());
+                TestAudioSource.set(pcm, getString(R.string.loracar_test_audio_name));
                 int seconds = Math.max(1, pcm.length / 8000);
                 runOnUiThread(() -> {
                     updateControls();
@@ -698,6 +696,8 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
             } catch (Exception error) {
                 runOnUiThread(() -> Toast.makeText(this,
                         R.string.loracar_test_audio_failed, Toast.LENGTH_LONG).show());
+            } finally {
+                if (cached.exists()) cached.delete();
             }
         }, "loracar-test-music").start();
     }

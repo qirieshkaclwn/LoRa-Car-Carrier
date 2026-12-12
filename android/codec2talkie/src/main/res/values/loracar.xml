@@ -51,12 +51,12 @@
     <string name="loracar_test_audio">Тест: музыка</string>
     <string name="loracar_test_audio_enabled">Тест: музыка загружена</string>
     <string name="loracar_test_audio_title">Тест музыки</string>
-    <string name="loracar_test_audio_help">Положи MP3 в Android/data/ru.qirieshka.loracar/files/test-music.mp3 и нажми «Загрузить». В канале файл будет играть по кругу вместо микрофона. Музыкальные файлы в APK не встроены.</string>
-    <string name="loracar_test_audio_selected">Загружено: %1$s. При входе в канал файл будет передаваться циклически.</string>
+    <string name="loracar_test_audio_help">В приложение встроен тестовый трек «Серёжа Лазарев — Миллион алых роз». Нажми «Загрузить», затем войди в канал — музыка будет играть по кругу вместо микрофона.</string>
+    <string name="loracar_test_audio_selected">Загружено: %1$s. При входе в канал музыка будет передаваться циклически.</string>
     <string name="loracar_test_audio_choose">Загрузить</string>
     <string name="loracar_test_audio_disable">Выключить тест</string>
     <string name="loracar_test_audio_loading">Загружаю музыку…</string>
     <string name="loracar_test_audio_ready">Музыка готова: %1$d с. Войди в канал.</string>
     <string name="loracar_test_audio_failed">Не удалось прочитать test-music.mp3</string>
-    <string name="loracar_test_audio_missing">Нет файла %1$s/test-music.mp3</string>
+    <string name="loracar_test_audio_name">Серёжа Лазарев — Миллион алых роз</string>
 </resources>
