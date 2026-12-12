@@ -47,4 +47,5 @@
     <string name="loracar_settings_invalid_frequency">Введи частоту от 430 до 440 МГц</string>
     <string name="loracar_settings_saved">Настройки связи сохранены</string>
     <string name="loracar_config_summary">%1$s МГц · SF%2$d · %3$d dBm · Codec2 700C</string>
+    <string name="loracar_version">v%1$s</string>
 </resources>

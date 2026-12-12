@@ -328,7 +328,16 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         LinearLayout page = column();
         page.setPadding(dp(24), dp(28), dp(24), dp(24));
         scroll.addView(page);
-        page.addView(label(getString(R.string.app_name), 36, TEXT, true));
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = label(getString(R.string.app_name), 36, TEXT, true);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView version = label(getString(R.string.loracar_version, BuildConfig.VERSION_NAME),
+                14, MUTED, false);
+        version.setGravity(Gravity.END);
+        header.addView(version);
+        page.addView(header);
 
         LinearLayout connection = column();
         connection.setPadding(dp(18), dp(17), dp(18), dp(14));
