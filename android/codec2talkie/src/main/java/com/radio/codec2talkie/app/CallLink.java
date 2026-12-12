@@ -35,8 +35,8 @@ public final class CallLink {
     // slot this is commonly 450-550 ms, so do not mistake normal link
     // latency for packet loss and fall back to the 450 bit/s codec.
     private static final int TIMELY_REPLY_MS = 700;
-    private static final int BAD_TURN_LIMIT = 6;
-    private static final int UPGRADE_TURNS = 24;
+    private static final int BAD_TURN_LIMIT = 12;
+    private static final int UPGRADE_TURNS = 8;
     private static final int METRICS_INTERVAL_MS = 5000;
     private static final int DISCOVERY_MS = 2200;
     private static final int LINK_TIMEOUT_MS = 4500;

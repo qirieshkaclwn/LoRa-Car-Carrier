@@ -5,6 +5,7 @@ import android.media.AudioDeviceInfo;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.audiofx.AcousticEchoCanceler;
+import android.os.SystemClock;
 import android.util.Log;
 
 import com.radio.codec2talkie.tools.Dsp;
@@ -15,7 +16,8 @@ import java.util.Arrays;
 
 final class CallAudio {
     private static final String TAG = "LoRaCallAudio";
-    private static final int QUEUE_FRAMES = 14;
+    private static final int QUEUE_FRAMES = 40;
+    private static final int PLAYBACK_PRIME_MS = 300;
     private static final int FRAMES_PER_PACKET = 13;
     private static final int LOW_FRAME_BITS = 18;
     private static final int LOW_FRAME_BYTES = 3;
@@ -42,6 +44,7 @@ final class CallAudio {
     private int inputSize;
     private int outputOffset;
     private boolean active;
+    private long playbackNotBefore;
     private int capturedFrames;
     private int decodedFrames;
     private int writtenSamples;
@@ -83,6 +86,7 @@ final class CallAudio {
             echoCanceler = null;
         }
         inputSize = outputOffset = 0;
+        playbackNotBefore = 0;
         captured.clear();
         playback.clear();
     }
@@ -103,6 +107,7 @@ final class CallAudio {
             }
         }
 
+        if (SystemClock.elapsedRealtime() < playbackNotBefore) return;
         while (!playback.isEmpty()) {
             short[] block = playback.peekFirst();
             int written = speaker.write(block, outputOffset, block.length - outputOffset,
@@ -138,6 +143,9 @@ final class CallAudio {
     }
 
     void play(byte[] voice, boolean low) {
+        if (playback.isEmpty()) {
+            playbackNotBefore = SystemClock.elapsedRealtime() + PLAYBACK_PRIME_MS;
+        }
         int frames = low ? voice.length * 8 / LOW_FRAME_BITS : voice.length / frameSize;
         int expected = low ? (frames * LOW_FRAME_BITS + 7) / 8 : frames * frameSize;
         if (frames > FRAMES_PER_PACKET || voice.length != expected) return;
