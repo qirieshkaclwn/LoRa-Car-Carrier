@@ -48,17 +48,15 @@
     <string name="loracar_settings_saved">Настройки связи сохранены</string>
     <string name="loracar_config_summary">%1$s МГц · SF%2$d · %3$d dBm · Codec2 1300</string>
     <string name="loracar_version">v%1$s</string>
-    <string name="loracar_test_audio">Тест: Серёжа Лазарев</string>
-    <string name="loracar_test_audio_enabled">Тест: Серёжа Лазарев готов</string>
-    <string name="loracar_test_audio_title">Тестовый голос</string>
-    <string name="loracar_test_audio_help">Будет синтезирована фраза «Серёжа Лазарев. Миллион алых роз.» и циклически передана в канал вместо микрофона. Нужен установленный русский голос Android TTS.</string>
-    <string name="loracar_test_audio_selected">Тест готов: %1$s. При входе в канал фраза будет передаваться циклически.</string>
-    <string name="loracar_test_audio_choose">Создать голос</string>
+    <string name="loracar_test_audio">Тест: музыка</string>
+    <string name="loracar_test_audio_enabled">Тест: музыка загружена</string>
+    <string name="loracar_test_audio_title">Тест музыки</string>
+    <string name="loracar_test_audio_help">Положи MP3 в Android/data/ru.qirieshka.loracar/files/test-music.mp3 и нажми «Загрузить». В канале файл будет играть по кругу вместо микрофона. Музыкальные файлы в APK не встроены.</string>
+    <string name="loracar_test_audio_selected">Загружено: %1$s. При входе в канал файл будет передаваться циклически.</string>
+    <string name="loracar_test_audio_choose">Загрузить</string>
     <string name="loracar_test_audio_disable">Выключить тест</string>
-    <string name="loracar_test_audio_loading">Создаю тестовый голос…</string>
-    <string name="loracar_test_audio_ready">Тест готов: %1$d с. Войди в канал.</string>
-    <string name="loracar_test_audio_failed">Не удалось создать тестовый голос</string>
-    <string name="loracar_test_audio_no_voice">Русский голос Android TTS не установлен</string>
-    <string name="loracar_test_audio_phrase">Серёжа Лазарев. Миллион алых роз.</string>
-    <string name="loracar_test_audio_name">Серёжа Лазарев · Миллион алых роз</string>
+    <string name="loracar_test_audio_loading">Загружаю музыку…</string>
+    <string name="loracar_test_audio_ready">Музыка готова: %1$d с. Войди в канал.</string>
+    <string name="loracar_test_audio_failed">Не удалось прочитать test-music.mp3</string>
+    <string name="loracar_test_audio_missing">Нет файла %1$s/test-music.mp3</string>
 </resources>

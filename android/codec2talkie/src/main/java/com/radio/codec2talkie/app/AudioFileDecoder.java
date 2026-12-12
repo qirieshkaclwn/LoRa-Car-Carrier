@@ -13,7 +13,7 @@ import java.nio.ByteOrder;
 
 public final class AudioFileDecoder {
     private static final int OUTPUT_SAMPLE_RATE = 8000;
-    private static final int MAX_SECONDS = 30;
+    private static final int MAX_SECONDS = 300;
 
     private AudioFileDecoder() {}
 
