@@ -73,7 +73,6 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     private boolean ready;
     private boolean stopping;
     private Button call;
-    private Button decline;
     private CallLink.State callState = CallLink.State.IDLE;
     private Button connect;
     private Button keyButton;
@@ -82,6 +81,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     private TextView radioState;
     private TextView deviceName;
     private TextView signal;
+    private TextView channelMetrics;
 
     private final Handler handler = new Handler(Looper.getMainLooper(), message -> {
         if (isDestroyed()) return true;
@@ -96,12 +96,28 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
                 clearSession();
                 break;
             case EV_CALL_STATE:
+                if (!callState.isActive()) channelMetrics.setText(R.string.loracar_channel_measuring);
                 callState = CallLink.State.values()[message.arg1];
                 updateCallState();
                 break;
+            case EV_CHANNEL_METRICS:
+                if (callState.isActive()) {
+                    int missed = message.getData().getInt("missed", -1);
+                    int rtt = message.getData().getInt("rtt", -1);
+                    String rates = getString(R.string.loracar_channel_rates, message.arg1, message.arg2);
+                    String details = missed < 0 ? "" : getString(R.string.loracar_channel_missed, missed);
+                    if (rtt >= 0) {
+                        String latency = getString(R.string.loracar_channel_rtt, rtt);
+                        details = details.isEmpty() ? latency : details + "   ·   " + latency;
+                    }
+                    channelMetrics.setText(details.isEmpty() ? rates : rates + "\n" + details);
+                }
+                break;
             case EV_TX_ERROR:
             case EV_RX_ERROR:
-                showState(getString(R.string.loracar_radio_error), ADVISE);
+                if (callState == CallLink.State.IDLE) {
+                    showState(getString(R.string.loracar_radio_error), ADVISE);
+                }
                 break;
             case EV_RX_RADIO_LEVEL:
                 if (message.arg1 != 0) {
@@ -350,22 +366,15 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         call.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         call.setGravity(Gravity.CENTER);
         call.setOnClickListener(view -> {
-            if (service != null && ready) service.callPrimary();
+            if (service != null && ready) service.toggleVoiceChannel();
         });
         add(page, call, 0, dp(112));
-        decline = new Button(this);
-        decline.setAllCaps(false);
-        decline.setText(R.string.loracar_decline);
-        decline.setTextColor(TEXT);
-        decline.setBackgroundTintList(ColorStateList.valueOf(LINE));
-        decline.setOnClickListener(view -> {
-            if (service != null && ready) service.callEnd();
-        });
-        add(page, decline, 12, dp(52));
-
         signal = label(radioSummary(), 14, MUTED, false);
         signal.setGravity(Gravity.CENTER);
         add(page, signal, 22, -2);
+        channelMetrics = label(getString(R.string.loracar_channel_measuring), 15, TEXT, false);
+        channelMetrics.setGravity(Gravity.CENTER);
+        add(page, channelMetrics, 12, -2);
         setContentView(scroll);
         updateControls();
     }
@@ -380,13 +389,9 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         int label = R.string.loracar_ready;
         int color = RECEIVE;
         switch (callState) {
-            case DIALING: label = R.string.loracar_call_dialing; color = ADVISE; break;
-            case INCOMING: label = R.string.loracar_call_incoming; break;
-            case ACCEPTING: label = R.string.loracar_connecting; color = ADVISE; break;
-            case ACTIVE: label = R.string.loracar_call_active; break;
-            case ENDED: label = R.string.loracar_call_ended; break;
-            case UNANSWERED: label = R.string.loracar_call_unanswered; color = ADVISE; break;
-            case LOST: label = R.string.loracar_call_lost; color = ADVISE; break;
+            case WAITING: label = R.string.loracar_channel_waiting; color = ADVISE; break;
+            case ACTIVE: label = R.string.loracar_channel_active; break;
+            case ACTIVE_LOW: label = R.string.loracar_channel_active_low; break;
             default: break;
         }
         showState(getString(label), color);
@@ -394,20 +399,17 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     }
 
     private void updateControls() {
-        boolean inCall = callState == CallLink.State.DIALING || callState == CallLink.State.ACCEPTING
-                || callState == CallLink.State.ACTIVE;
-        boolean incoming = callState == CallLink.State.INCOMING;
+        boolean inChannel = callState != CallLink.State.IDLE;
         call.setEnabled(ready && !stopping);
-        call.setText(incoming ? R.string.loracar_answer
-                : inCall ? R.string.loracar_end_call : R.string.loracar_dial);
+        call.setText(inChannel ? R.string.loracar_channel_leave : R.string.loracar_channel_join);
         call.setTextColor(ready ? BACKGROUND : MUTED);
-        call.setBackground(paint(ready ? (inCall ? ADVISE : RECEIVE) : SURFACE, LINE, 26));
-        decline.setVisibility(incoming ? View.VISIBLE : View.GONE);
+        call.setBackground(paint(ready ? (inChannel ? ADVISE : RECEIVE) : SURFACE, LINE, 26));
+        channelMetrics.setVisibility(ready && callState.isActive() ? View.VISIBLE : View.GONE);
         keyButton.setEnabled(!starting && service == null && !AppService.isRunning);
         keyButton.setText(CallKeyStore.hasKey(this) ? R.string.loracar_key_ready : R.string.loracar_key_title);
-        settingsButton.setEnabled(!starting && !stopping && !inCall && !incoming
+        settingsButton.setEnabled(!starting && !stopping && !inChannel
                 && (service == null || !AppService.isRunning));
-        connect.setEnabled(!starting && !stopping && !inCall && !incoming && (service == null || AppService.isRunning));
+        connect.setEnabled(!starting && !stopping && !inChannel && (service == null || AppService.isRunning));
         connect.setText(service != null && AppService.isRunning
                 ? R.string.loracar_disconnect : R.string.loracar_connect);
     }

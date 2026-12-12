@@ -310,9 +310,10 @@ void serviceRadio() {
     return;
   }
 
-  // For SX1278, RxDone and TxDone are latched on DIO0 until the IRQ is cleared.
-  const bool done = digitalRead(PinDio0) == HIGH;
+  // Poll the SX1278 interrupt register so RX and TX do not depend on DIO0.
+  const uint32_t irq = radio.getIrqFlags();
   if (radioState == RadioState::Transmit) {
+    const bool done = (irq & RADIOLIB_SX127X_CLEAR_IRQ_FLAG_TX_DONE) != 0;
     if (!done && millis() - txStartedAt < txTimeoutMs) {
       return;
     }
@@ -329,7 +330,7 @@ void serviceRadio() {
     return;
   }
 
-  if (!done) {
+  if ((irq & RADIOLIB_SX127X_CLEAR_IRQ_FLAG_RX_DONE) == 0) {
     return;
   }
   uint8_t data[kiss::MaxPayload];
@@ -392,20 +393,31 @@ bool applyKissProfile(const uint8_t* data, size_t size) {
   candidate.frequencyHz = frequencyRx;
   candidate.powerDbm = static_cast<int8_t>(power);
   candidate.spreadingFactor = static_cast<uint8_t>(spreadingFactor);
-  if (candidate.frequencyHz == profile.frequencyHz &&
-      candidate.powerDbm == profile.powerDbm &&
-      candidate.spreadingFactor == profile.spreadingFactor) {
-    Serial.println("KISS radio parameters match");
-    return true;
+  // The app controls the radio only while it is connected. Opening the LoRa Car
+  // link from the phone is the user action that authorizes RF transmission.
+  candidate.txEnabled = 1;
+  if (!validProfile(candidate)) {
+    Serial.println("KISS radio profile rejected: invalid profile");
+    return false;
   }
-  if (!validProfile(candidate) || !configureRadio(candidate) || !saveProfile(candidate)) {
+
+  const bool sameRadio = candidate.frequencyHz == profile.frequencyHz &&
+      candidate.powerDbm == profile.powerDbm &&
+      candidate.spreadingFactor == profile.spreadingFactor;
+  if (!sameRadio && !configureRadio(candidate)) {
     Serial.println("KISS radio profile apply failed; previous profile restored");
     configureRadio(profile);
     return false;
   }
+  if (!saveProfile(candidate)) {
+    Serial.println("KISS radio profile save failed; previous profile restored");
+    if (!sameRadio) configureRadio(profile);
+    return false;
+  }
 
   profile = candidate;
-  Serial.println("KISS radio profile applied");
+  Serial.println(sameRadio ? "KISS radio parameters match; TX enabled"
+                           : "KISS radio profile applied; TX enabled");
   status();
   return true;
 }

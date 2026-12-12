@@ -1,4 +1,4 @@
-/* LoRa Car call protocol over BLE KISS, GPL-2.0. */
+/* LoRa Car voice channel over BLE KISS, GPL-2.0. */
 package com.radio.codec2talkie.app;
 
 import java.io.IOException;
@@ -6,38 +6,68 @@ import java.nio.ByteBuffer;
 import java.security.SecureRandom;
 import java.util.Arrays;
 
-/** The caller allocates every on-air turn. The callee only sends in response to a packet. */
+/** The peer with the lower session token schedules the radio turns. */
 public final class CallLink {
-    public enum State { IDLE, DIALING, VERIFYING, INCOMING, ACCEPTING, ACTIVE, ENDED, UNANSWERED, LOST }
+    public enum State {
+        IDLE, WAITING, ACTIVE, ACTIVE_LOW;
+
+        public boolean isActive() {
+            return this == ACTIVE || this == ACTIVE_LOW;
+        }
+    }
+
+    private enum Phase { IDLE, SEEKING, VERIFYING, ACCEPTING, ACTIVE }
 
     interface Wire {
         void send(byte[] packet) throws IOException;
-        void play(byte[] voice);
-        byte[] takeVoice();
+        void play(byte[] voice, boolean low);
+        byte[] takeVoice(boolean low);
         void stateChanged(State state);
     }
 
     private static final int MAGIC = 0x4c524302; // LRC v2
     private static final int HEADER = 17;
     private static final int INVITE = 1, ACCEPT = 2, END = 3, POLL = 4, REPLY = 5, CHALLENGE = 6, PROOF = 7;
+    private static final int POLL_LOW = 8, REPLY_LOW = 9;
+    private static final int ADAPTIVE_VOICE = 1;
     private static final int SLOT_MS = 520;
-    private static final int INVITE_MS = 1100;
-    private static final int RING_MS = 30_000;
+    // A reply is one LoRa hop back plus one forward. At SF7 and a 520 ms
+    // slot this is commonly 450-550 ms, so do not mistake normal link
+    // latency for packet loss and fall back to the 450 bit/s codec.
+    private static final int TIMELY_REPLY_MS = 700;
+    private static final int BAD_TURN_LIMIT = 6;
+    private static final int UPGRADE_TURNS = 24;
+    private static final int METRICS_INTERVAL_MS = 5000;
+    private static final int DISCOVERY_MS = 2200;
     private static final int LINK_TIMEOUT_MS = 4500;
     static final int MAX_VOICE = 52;
     private static final byte[] EMPTY = new byte[0];
 
     private final Wire wire;
-    private State state = State.IDLE;
     private final SecureRandom random = new SecureRandom();
+    private Phase phase = Phase.IDLE;
     private long session;
     private byte[] challenge;
-    private boolean answerOnProof;
     private int sequence;
+    private int lastReply;
+    private boolean adaptive;
+    private boolean low;
+    private int badTurns;
+    private int stableTurns;
+    private long lastPollAt;
+    private boolean timelyReply;
+    private long metricsSince;
+    private int sentVoiceBytes;
+    private int receivedVoiceBytes;
+    private int measuredTurns;
+    private int missedTurns;
+    private int replyCount;
+    private long roundTripSum;
     private boolean caller;
     private long nextSend;
     private long deadline;
     private long endedSession;
+    private long endUntil;
     private int endRetries;
 
     CallLink(Wire wire) {
@@ -45,97 +75,76 @@ public final class CallLink {
     }
 
     State state() {
-        return state;
-    }
-
-    void primary(long now, long newSession) throws IOException {
-        switch (state) {
-            case IDLE:
-            case ENDED:
-            case UNANSWERED:
-            case LOST:
-                session = newSession == 0 ? 1 : newSession;
-                endedSession = 0;
-                endRetries = 0;
-                caller = true;
-                sequence = 0;
-                deadline = now + RING_MS;
-                nextSend = now;
-                setState(State.DIALING);
-                tick(now);
-                break;
-            case INCOMING:
-                accept(now);
-                break;
-            case DIALING:
-            case VERIFYING:
-            case ACCEPTING:
-            case ACTIVE:
-                end();
-                break;
+        switch (phase) {
+            case IDLE: return State.IDLE;
+            case ACTIVE: return low ? State.ACTIVE_LOW : State.ACTIVE;
+            default: return State.WAITING;
         }
     }
 
-    void end() throws IOException {
-        switch (state) {
-            case DIALING:
-            case VERIFYING:
-            case INCOMING:
-            case ACCEPTING:
-            case ACTIVE:
-                endedSession = session;
-                // The active callee waits for the caller's next poll before sending END.
-                if (state == State.ACTIVE) {
-                    if (caller) endRetries = 2;
-                } else {
-                    send(END, sequence, EMPTY);
-                }
-                setState(State.ENDED);
-                break;
-            default:
-                break;
+    void toggle(long now) {
+        if (phase == Phase.IDLE) {
+            low = false;
+            seek(now, random.nextLong());
+        } else {
+            leave(now);
         }
+    }
+
+    private void seek(long now, long newSession) {
+        session = newSession == 0 ? 1 : newSession;
+        caller = true;
+        sequence = lastReply = 0;
+        adaptive = false;
+        badTurns = stableTurns = 0;
+        metricsSince = 0;
+        resetMetrics();
+        challenge = null;
+        nextSend = now + random.nextInt(350);
+        endRetries = 0;
+        setPhase(Phase.SEEKING);
+    }
+
+    private void leave(long now) {
+        endedSession = session;
+        endUntil = now + LINK_TIMEOUT_MS;
+        if (caller && phase == Phase.ACTIVE) endRetries = 2;
+        challenge = null;
+        setPhase(Phase.IDLE);
     }
 
     void tick(long now) throws IOException {
-        switch (state) {
-            case DIALING:
-                if (now >= deadline) {
-                    endedSession = session;
-                    setState(State.UNANSWERED);
-                } else if (now >= nextSend) {
-                    send(INVITE, 0, EMPTY);
-                    nextSend = now + INVITE_MS + random.nextInt(300);
+        switch (phase) {
+            case SEEKING:
+                if (now >= nextSend) {
+                    send(INVITE, ADAPTIVE_VOICE, EMPTY);
+                    nextSend = now + DISCOVERY_MS + random.nextInt(650);
                 }
                 break;
             case VERIFYING:
-                if (now >= deadline) setState(State.IDLE);
-                break;
-            case INCOMING:
             case ACCEPTING:
-                if (now >= deadline) {
-                    endedSession = session;
-                    setState(State.UNANSWERED);
-                }
-                break;
             case ACTIVE:
                 if (now >= deadline) {
-                    endedSession = session;
-                    setState(State.LOST);
-                } else if (caller && now >= nextSend) {
-                    sequence++;
-                    send(POLL, sequence, wire.takeVoice());
+                    if (phase == Phase.ACTIVE && adaptive) low = true;
+                    seek(now, random.nextLong());
+                } else if (phase == Phase.ACTIVE && caller && now >= nextSend) {
+                    if (sequence != 0) {
+                        measuredTurns++;
+                        if (!timelyReply) missedTurns++;
+                        if (adaptive) updateQuality();
+                    }
+                    timelyReply = false;
+                    lastPollAt = now;
+                    sendVoice(low ? POLL_LOW : POLL, ++sequence);
                     nextSend = now + SLOT_MS;
                 }
                 break;
-            case ENDED:
-                if (endRetries > 0 && now >= nextSend) {
+            case IDLE:
+                if (endRetries > 0 && now >= nextSend && now < endUntil) {
                     send(END, sequence, EMPTY);
                     endRetries--;
                     nextSend = now + SLOT_MS;
                 }
-                break;
-            default:
                 break;
         }
     }
@@ -147,7 +156,10 @@ public final class CallLink {
         long token = packet.getLong();
         int id = packet.getInt();
         int type = packet.get() & 0xff;
-        if (token == 0 || type < INVITE || type > PROOF) return;
+        if (token == 0 || type < INVITE || type > REPLY_LOW) return;
+        boolean lowPacket = type == POLL_LOW || type == REPLY_LOW;
+        if (type == POLL_LOW) type = POLL;
+        if (type == REPLY_LOW) type = REPLY;
         int size = bytes.length - HEADER;
         if (type == CHALLENGE || type == PROOF) {
             if (size != 16) return;
@@ -155,99 +167,131 @@ public final class CallLink {
             return;
         }
 
+        if (phase == Phase.IDLE) {
+            // The responding peer can signal departure on the next scheduled turn.
+            if (!caller && type == POLL && token == endedSession && now < endUntil) {
+                send(END, id, EMPTY);
+            }
+            return;
+        }
         if (type == INVITE) {
-            if (token == endedSession) {
-                if (session == token) send(END, 0, EMPTY);
-                return;
+            if (phase == Phase.SEEKING && token < session) {
+                session = token;
+                caller = false;
+                adaptive = (id & ADAPTIVE_VOICE) != 0;
+                challenge = new byte[16];
+                random.nextBytes(challenge);
+                deadline = now + LINK_TIMEOUT_MS;
+                setPhase(Phase.VERIFYING);
             }
-            if (state == State.DIALING && token != session && token < session) {
-                verifyCaller(token, now, true);
-            } else if (state == State.VERIFYING && token == session) {
+            if (token == session && phase == Phase.VERIFYING) {
                 send(CHALLENGE, 0, challenge);
-            } else if (state == State.ACCEPTING && token == session) {
-                send(ACCEPT, 0, EMPTY);
-            } else if (state == State.IDLE || state == State.ENDED
-                    || state == State.LOST || state == State.UNANSWERED) {
-                verifyCaller(token, now, false);
+            } else if (token == session && phase == Phase.ACCEPTING) {
+                send(ACCEPT, ADAPTIVE_VOICE, EMPTY);
             }
             return;
         }
-        if (token != session) return;
+        if (token != session || (lowPacket && !adaptive)) return;
 
-        if (type == CHALLENGE && caller && state == State.DIALING) {
+        if (type == END) {
+            seek(now, random.nextLong());
+        } else if (type == CHALLENGE && phase == Phase.SEEKING) {
             send(PROOF, 0, Arrays.copyOfRange(bytes, HEADER, bytes.length));
-            return;
-        }
-        if (type == PROOF && !caller && state == State.VERIFYING
+        } else if (type == PROOF && phase == Phase.VERIFYING
                 && Arrays.equals(challenge, Arrays.copyOfRange(bytes, HEADER, bytes.length))) {
             challenge = null;
-            if (answerOnProof) {
-                accept(now);
-            } else {
-                deadline = now + RING_MS;
-                setState(State.INCOMING);
-            }
-            return;
-        }
-
-        if (type == END && (state == State.DIALING || state == State.VERIFYING
-                || state == State.INCOMING || state == State.ACCEPTING || state == State.ACTIVE)) {
-            endedSession = session;
-            setState(State.ENDED);
-            return;
-        }
-        if (type == ACCEPT && caller && state == State.DIALING) {
+            deadline = now + LINK_TIMEOUT_MS;
+            setPhase(Phase.ACCEPTING);
+            send(ACCEPT, ADAPTIVE_VOICE, EMPTY);
+        } else if (type == ACCEPT && phase == Phase.SEEKING) {
+            adaptive = (id & ADAPTIVE_VOICE) != 0;
+            if (!adaptive) selectQuality(false);
             deadline = now + LINK_TIMEOUT_MS;
             nextSend = now;
-            setState(State.ACTIVE);
+            setPhase(Phase.ACTIVE);
             tick(now);
-            return;
-        }
-        if (type == POLL && !caller) {
-            if (endedSession == session) {
-                send(END, id, EMPTY);
-                return;
-            }
-            if (state != State.ACCEPTING && state != State.ACTIVE) return;
-            if (id - sequence <= 0) return;
+        } else if (type == POLL && !caller && (phase == Phase.ACCEPTING || phase == Phase.ACTIVE)
+                && id > sequence) {
+            measuredTurns += id - sequence;
+            missedTurns += id - sequence - 1;
             sequence = id;
             deadline = now + LINK_TIMEOUT_MS;
-            setState(State.ACTIVE);
-            send(REPLY, id, wire.takeVoice());
-            play(bytes);
-            return;
-        }
-        if (type == REPLY && caller && state == State.ACTIVE && id == sequence) {
-            deadline = now + LINK_TIMEOUT_MS;
-            if (lastPlayedReply != id) {
-                lastPlayedReply = id;
-                play(bytes);
+            selectQuality(lowPacket);
+            setPhase(Phase.ACTIVE);
+            sendVoice(low ? REPLY_LOW : REPLY, id);
+            play(bytes, low);
+        } else if (type == REPLY && caller && phase == Phase.ACTIVE
+                && id > lastReply && id <= sequence && sequence - id <= 1) {
+            lastReply = id;
+            if (id == sequence) {
+                long roundTrip = now - lastPollAt;
+                timelyReply = roundTrip <= TIMELY_REPLY_MS;
+                roundTripSum += roundTrip;
+                replyCount++;
             }
+            deadline = now + LINK_TIMEOUT_MS;
+            play(bytes, lowPacket);
         }
     }
 
-    private int lastPlayedReply = -1;
-
-    private void verifyCaller(long token, long now, boolean answer) throws IOException {
-        session = token;
-        caller = false;
-        sequence = 0;
-        answerOnProof = answer;
-        challenge = new byte[16];
-        random.nextBytes(challenge);
-        deadline = now + LINK_TIMEOUT_MS;
-        setState(State.VERIFYING);
-        send(CHALLENGE, 0, challenge);
+    private void updateQuality() {
+        badTurns = timelyReply ? Math.max(0, badTurns - 1) : Math.min(BAD_TURN_LIMIT, badTurns + 2);
+        stableTurns = timelyReply ? Math.min(UPGRADE_TURNS, stableTurns + 1) : 0;
+        if (!low && badTurns >= BAD_TURN_LIMIT) selectQuality(true);
+        if (low && stableTurns >= UPGRADE_TURNS) selectQuality(false);
     }
 
-    private void accept(long now) throws IOException {
-        deadline = now + LINK_TIMEOUT_MS;
-        setState(State.ACCEPTING);
-        send(ACCEPT, 0, EMPTY);
+    private void selectQuality(boolean newLow) {
+        if (newLow != low) {
+            State previous = state();
+            low = newLow;
+            badTurns = stableTurns = 0;
+            notifyState(previous);
+        }
     }
 
-    private void play(byte[] bytes) {
-        if (bytes.length > HEADER) wire.play(Arrays.copyOfRange(bytes, HEADER, bytes.length));
+    private void play(byte[] bytes, boolean packetLow) {
+        receivedVoiceBytes += bytes.length - HEADER;
+        if (bytes.length > HEADER) wire.play(Arrays.copyOfRange(bytes, HEADER, bytes.length), packetLow);
+    }
+
+    private void sendVoice(int type, int id) throws IOException {
+        byte[] voice = wire.takeVoice(low);
+        send(type, id, voice);
+        sentVoiceBytes += voice.length;
+    }
+
+    static final class Metrics {
+        final int receiveBps;
+        final int sendBps;
+        final int missedPercent;
+        final int roundTripMs;
+
+        Metrics(int receiveBps, int sendBps, int missedPercent, int roundTripMs) {
+            this.receiveBps = receiveBps;
+            this.sendBps = sendBps;
+            this.missedPercent = missedPercent;
+            this.roundTripMs = roundTripMs;
+        }
+    }
+
+    Metrics metrics(long now) {
+        if (phase != Phase.ACTIVE) return null;
+        if (metricsSince == 0) metricsSince = now;
+        long elapsed = now - metricsSince;
+        if (elapsed < METRICS_INTERVAL_MS) return null;
+        Metrics result = new Metrics((int)(receivedVoiceBytes * 8000L / elapsed),
+                (int)(sentVoiceBytes * 8000L / elapsed),
+                measuredTurns == 0 ? -1 : (int)Math.round(missedTurns * 100.0 / measuredTurns),
+                replyCount == 0 ? -1 : (int)(roundTripSum / replyCount));
+        metricsSince = now;
+        resetMetrics();
+        return result;
+    }
+
+    private void resetMetrics() {
+        sentVoiceBytes = receivedVoiceBytes = measuredTurns = missedTurns = replyCount = 0;
+        roundTripSum = 0;
     }
 
     private void send(int type, int id, byte[] voice) throws IOException {
@@ -256,11 +300,14 @@ public final class CallLink {
         wire.send(bytes);
     }
 
-    private void setState(State newState) {
-        if (state != newState) {
-            state = newState;
-            if (newState != State.ACTIVE) lastPlayedReply = -1;
-            wire.stateChanged(newState);
-        }
+    private void setPhase(Phase newPhase) {
+        State previous = state();
+        phase = newPhase;
+        notifyState(previous);
+    }
+
+    private void notifyState(State previous) {
+        State current = state();
+        if (previous != current) wire.stateChanged(current);
     }
 }

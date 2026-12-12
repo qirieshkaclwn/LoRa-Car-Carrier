@@ -31,8 +31,8 @@ public enum AppMessage {
     CMD_SEND_MESSAGE(25),
     CMD_RETRY_MESSAGE(26),
     EV_CALL_STATE(27),
-    CMD_CALL_PRIMARY(28),
-    CMD_CALL_END(29);
+    CMD_TOGGLE_VOICE_CHANNEL(28),
+    EV_CHANNEL_METRICS(29);
 
     private final int _value;
 

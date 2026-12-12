@@ -27,7 +27,6 @@ import java.util.Timer;
 import java.util.TimerTask;
 import java.util.Arrays;
 import java.security.GeneralSecurityException;
-import java.security.SecureRandom;
 
 import com.radio.codec2talkie.protocol.aprs.tools.AprsIsData;
 import com.radio.codec2talkie.protocol.message.TextMessage;
@@ -75,11 +74,11 @@ public class AppWorker extends Thread {
     private final Transport _transport;
     private final CallLink callLink;
     private final EncryptedCallPackets callPackets;
-    private final SecureRandom callTokens = new SecureRandom();
     private CallAudio callAudio;
     private IOException callReceiveError;
     private int previousAudioMode = AudioManager.MODE_NORMAL;
     private boolean callAudioMode;
+    private boolean callSpeakerSelected;
 
     // input data, bt -> audio
     private AudioTrack _systemAudioPlayer;
@@ -143,11 +142,11 @@ public class AppWorker extends Thread {
                         throw new IOException("Could not authenticate the packet", error);
                     }
                 }
-                @Override public void play(byte[] voice) {
-                    callAudio.play(voice);
+                @Override public void play(byte[] voice, boolean low) {
+                    callAudio.play(voice, low);
                 }
-                @Override public byte[] takeVoice() {
-                    return callAudio.takeVoice();
+                @Override public byte[] takeVoice(boolean low) {
+                    return callAudio.takeVoice(low);
                 }
                 @Override public void stateChanged(CallLink.State state) {
                     updateCallState(state);
@@ -248,23 +247,21 @@ public class AppWorker extends Thread {
         return _transport.name();
     }
 
-    public void callPrimary() {
+    public void toggleVoiceChannel() {
         Handler handler = _onMessageReceived;
-        if (handler != null && callLink != null) handler.sendEmptyMessage(AppMessage.CMD_CALL_PRIMARY.toInt());
-    }
-
-    public void callEnd() {
-        Handler handler = _onMessageReceived;
-        if (handler != null && callLink != null) handler.sendEmptyMessage(AppMessage.CMD_CALL_END.toInt());
+        if (handler != null && callLink != null) handler.sendEmptyMessage(AppMessage.CMD_TOGGLE_VOICE_CHANNEL.toInt());
     }
 
     private void updateCallState(CallLink.State state) {
         AudioManager audio = (AudioManager)_context.getSystemService(Context.AUDIO_SERVICE);
-        if (state == CallLink.State.ACTIVE) {
-            if (audio != null) {
+        if (state.isActive()) {
+            if (audio != null && !callAudioMode) {
                 previousAudioMode = audio.getMode();
                 audio.setMode(AudioManager.MODE_IN_COMMUNICATION);
                 callAudioMode = true;
+                if (_systemAudioPlayer.getAudioAttributes().getUsage() == AudioAttributes.USAGE_VOICE_COMMUNICATION) {
+                    selectCallSpeaker(audio);
+                }
             }
             callAudio.start();
         } else {
@@ -275,8 +272,32 @@ public class AppWorker extends Thread {
         message.sendToTarget();
     }
 
+    private void selectCallSpeaker(AudioManager audio) {
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            AudioDeviceInfo current = audio.getCommunicationDevice();
+            if (current != null && current.getType() != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) return;
+            for (AudioDeviceInfo device : audio.getAvailableCommunicationDevices()) {
+                if (device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                    callSpeakerSelected = audio.setCommunicationDevice(device);
+                    return;
+                }
+            }
+        } else if (!audio.isSpeakerphoneOn() && !audio.isWiredHeadsetOn() && !audio.isBluetoothScoOn()) {
+            audio.setSpeakerphoneOn(true);
+            callSpeakerSelected = true;
+        }
+    }
+
     private void restoreAudioMode(AudioManager audio) {
         if (callAudioMode && audio != null) {
+            if (callSpeakerSelected) {
+                if (android.os.Build.VERSION.SDK_INT >= 31) {
+                    audio.clearCommunicationDevice();
+                } else {
+                    audio.setSpeakerphoneOn(false);
+                }
+                callSpeakerSelected = false;
+            }
             audio.setMode(previousAudioMode);
             callAudioMode = false;
         }
@@ -616,8 +637,17 @@ public class AppWorker extends Thread {
         if (callLink != null) {
             _protocol.receive();
             if (callReceiveError != null) throw callReceiveError;
-            if (callLink.state() == CallLink.State.ACTIVE) callAudio.tick();
-            callLink.tick(SystemClock.elapsedRealtime());
+            if (callLink.state().isActive()) callAudio.tick();
+            long now = SystemClock.elapsedRealtime();
+            callLink.tick(now);
+            CallLink.Metrics metrics = callLink.metrics(now);
+            if (metrics != null) {
+                Message message = _onWorkerStateChanged.obtainMessage(AppMessage.EV_CHANNEL_METRICS.toInt(),
+                        metrics.receiveBps, metrics.sendBps);
+                message.getData().putInt("missed", metrics.missedPercent);
+                message.getData().putInt("rtt", metrics.roundTripMs);
+                message.sendToTarget();
+            }
             return;
         }
         processRecordPlaybackToggle();
@@ -648,11 +678,8 @@ public class AppWorker extends Thread {
                 case CMD_PROCESS:
                     processRxTx();
                     break;
-                case CMD_CALL_PRIMARY:
-                    callLink.primary(SystemClock.elapsedRealtime(), callTokens.nextLong());
-                    break;
-                case CMD_CALL_END:
-                    callLink.end();
+                case CMD_TOGGLE_VOICE_CHANNEL:
+                    callLink.toggle(SystemClock.elapsedRealtime());
                     break;
                 case CMD_QUIT:
                     quitProcessing();

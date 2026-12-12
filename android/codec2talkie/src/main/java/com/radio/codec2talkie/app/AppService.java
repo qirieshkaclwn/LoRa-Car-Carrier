@@ -20,8 +20,6 @@ import android.os.Looper;
 import android.os.Message;
 import android.os.Messenger;
 import android.os.PowerManager;
-import android.media.Ringtone;
-import android.media.RingtoneManager;
 import android.os.RemoteException;
 import android.util.Log;
 import android.widget.Toast;
@@ -69,38 +67,22 @@ public class AppService extends Service {
 
     private boolean voiceReady;
     private CallLink.State callState = CallLink.State.IDLE;
-    private Ringtone ring;
 
     public CallLink.State getCallState() {
         return callState;
     }
 
-    public void callPrimary() {
-        if (_appWorker != null) _appWorker.callPrimary();
-    }
-
-    public void callEnd() {
-        if (_appWorker != null) _appWorker.callEnd();
+    public void toggleVoiceChannel() {
+        if (_appWorker != null) _appWorker.toggleVoiceChannel();
     }
 
     private void updateCall(CallLink.State state) {
         callState = state;
-        if (state == CallLink.State.INCOMING && ring == null) {
-            ring = RingtoneManager.getRingtone(this,
-                    RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE));
-            if (ring != null) {
-                if (Build.VERSION.SDK_INT >= 28) ring.setLooping(true);
-                ring.play();
-            }
-        } else if (state != CallLink.State.INCOMING && ring != null) {
-            ring.stop();
-            ring = null;
-        }
         int text;
         switch (state) {
-            case INCOMING: text = R.string.loracar_call_incoming; break;
-            case DIALING: text = R.string.loracar_call_dialing; break;
-            case ACTIVE: text = R.string.loracar_call_active; break;
+            case WAITING: text = R.string.loracar_channel_waiting; break;
+            case ACTIVE: text = R.string.loracar_channel_active; break;
+            case ACTIVE_LOW: text = R.string.loracar_channel_active_low; break;
             default: text = R.string.loracar_ready;
         }
         if (_notificationManager != null) showServiceNotification(text, R.drawable.ic_app_action);
@@ -241,10 +223,6 @@ public class AppService extends Service {
 
     @Override
     public void onDestroy() {
-        if (ring != null) {
-            ring.stop();
-            ring = null;
-        }
         if (_appWorker != null) _appWorker.stopRunning();
         if (_serviceWakeLock != null && _serviceWakeLock.isHeld()) _serviceWakeLock.release();
         _serviceWakeLock = null;
@@ -291,10 +269,6 @@ public class AppService extends Service {
                         updateCall(CallLink.State.values()[msg.arg1]);
                         break;
                     case EV_DISCONNECTED:
-                        if (ring != null) {
-                            ring.stop();
-                            ring = null;
-                        }
                         callState = CallLink.State.IDLE;
                         voiceReady = false;
                         isRunning = false;

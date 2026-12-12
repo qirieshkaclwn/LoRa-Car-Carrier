@@ -347,11 +347,7 @@ public class Kiss implements Protocol {
                 resetState();
                 break;
             default:
-                if (_kissDataType == DataType.RAW) {
-                    receiveFrameByte(b);
-                } else if (_kissDataType == DataType.SIGNAL_REPORT || _kissDataType == DataType.TELEMETRY) {
-                    _kissCmdBuffer[_kissCmdBufferPos++] = b;
-                }
+                receiveDataByte(b);
                 break;
         }
     }
@@ -377,11 +373,11 @@ public class Kiss implements Protocol {
                     break;
                 case ESCAPE:
                     if (b == KISS_TFEND) {
-                        receiveFrameByte(KISS_FEND);
                         _kissState = State.GET_DATA;
+                        receiveDataByte(KISS_FEND);
                     } else if (b == KISS_TFESC) {
-                        receiveFrameByte(KISS_FESC);
                         _kissState = State.GET_DATA;
+                        receiveDataByte(KISS_FESC);
                     }
                     else if (b != KISS_FEND) {
                         Log.w(TAG, "Unknown KISS escape code: " + b);
@@ -410,6 +406,16 @@ public class Kiss implements Protocol {
             resetState();
         }
         _frameOutputBuffer[_frameOutputBufferPos++] = b;
+    }
+
+    private void receiveDataByte(byte b) {
+        if (_kissDataType == DataType.RAW) {
+            receiveFrameByte(b);
+        } else if (_kissCmdBufferPos < _kissCmdBuffer.length) {
+            _kissCmdBuffer[_kissCmdBufferPos++] = b;
+        } else {
+            _kissState = State.GET_END;
+        }
     }
 
     private void resetState() {
