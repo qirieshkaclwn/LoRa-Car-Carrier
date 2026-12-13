@@ -92,7 +92,8 @@ public class AppWorker extends Thread {
 
     // callbacks
     private final Handler _onWorkerStateChanged;
-    private Handler _onMessageReceived;
+    private volatile Handler _onMessageReceived;
+    private volatile boolean stopRequested;
     private final Timer _processPeriodicTimer;
     private final Timer _messageRetryPeriodicTimer;
 
@@ -110,8 +111,8 @@ public class AppWorker extends Thread {
     private final SharedPreferences _sharedPreferences;
 
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
-    public AppWorker(TransportFactory.TransportType transportType,
-                     Handler onWorkerStateChanged, Context context) throws IOException {
+    AppWorker(TransportFactory.TransportType transportType, Handler onWorkerStateChanged,
+              Context context, EncryptedCallPackets sessionPackets) throws IOException {
         _onWorkerStateChanged = onWorkerStateChanged;
 
         _context = context;
@@ -132,7 +133,7 @@ public class AppWorker extends Thread {
             CallLink.BwMode bwMode = "500000".equals(bwPref) ? CallLink.BwMode.FIXED_500
                     : ("250000".equals(bwPref) ? CallLink.BwMode.FIXED_250
                             : ("125000".equals(bwPref) ? CallLink.BwMode.FIXED_125 : CallLink.BwMode.AUTO));
-            callPackets = encrypted ? loadCallPackets(context) : null;
+            callPackets = encrypted ? (sessionPackets != null ? sessionPackets : loadCallPackets(context)) : null;
             callLink = new CallLink(new CallLink.Wire() {
                 @Override public void send(byte[] packet) throws IOException {
                     try {
@@ -175,12 +176,15 @@ public class AppWorker extends Thread {
             callPackets = null;
         }
 
-        _processPeriodicTimer = new Timer();
-        _messageRetryPeriodicTimer = new Timer();
-
         int audioSource = Integer.parseInt(_sharedPreferences.getString(PreferenceKeys.APP_AUDIO_SOURCE, "6"));
         int audioDestination = Integer.parseInt(_sharedPreferences.getString(PreferenceKeys.APP_AUDIO_DESTINATION, "1"));
         constructSystemAudioDevices(transportType, audioSource, audioDestination);
+        _processPeriodicTimer = new Timer();
+        _messageRetryPeriodicTimer = new Timer();
+    }
+
+    EncryptedCallPackets sessionPackets() {
+        return callPackets;
     }
 
     private static EncryptedCallPackets loadCallPackets(Context context) throws IOException {
@@ -282,6 +286,10 @@ public class AppWorker extends Thread {
         if (handler != null && callLink != null) handler.sendEmptyMessage(AppMessage.CMD_TOGGLE_VOICE_CHANNEL.toInt());
     }
 
+    void rejoinPtt() {
+        if (!stopRequested && callLink != null && callLink.isPttMode()) toggleVoiceChannel();
+    }
+
     public void togglePacketTest() {
         Handler handler = _onMessageReceived;
         if (handler != null && callLink != null) handler.sendEmptyMessage(AppMessage.CMD_TOGGLE_PACKET_TEST.toInt());
@@ -376,11 +384,9 @@ public class AppWorker extends Thread {
     }
 
     public void stopRunning() {
-        if (_currentStatus == AppMessage.EV_DISCONNECTED) return;
-        Log.i(TAG, "stopRunning()");
-        Message msg = new Message();
-        msg.what = AppMessage.CMD_QUIT.toInt();
-        _onMessageReceived.sendMessage(msg);
+        stopRequested = true;
+        Handler handler = _onMessageReceived;
+        if (handler != null) handler.sendEmptyMessage(AppMessage.CMD_QUIT.toInt());
     }
 
     public void sendPositionToTnc(Position position) {
@@ -690,6 +696,9 @@ public class AppWorker extends Thread {
 
     private void cleanup() {
         Log.i(TAG, "cleanup() started");
+        cancelListening();
+        _processPeriodicTimer.cancel();
+        _messageRetryPeriodicTimer.cancel();
         if (callAudio != null) {
             callAudio.close();
             restoreAudioMode((AudioManager)_context.getSystemService(Context.AUDIO_SERVICE));
@@ -867,8 +876,10 @@ public class AppWorker extends Thread {
                 _resampleAudioBuffer = new short[_protocol.getPcmAudioRecordBufferSize()];
             }
             startWorkerMessageHandler();
-            sendStatusUpdate(AppMessage.EV_CONNECTED, null);
-            Looper.loop();
+            if (!stopRequested) {
+                sendStatusUpdate(AppMessage.EV_CONNECTED, null);
+                Looper.loop();
+            }
         } catch (IOException | RuntimeException e) {
             Log.e(TAG, "Failed to start voice link", e);
         }

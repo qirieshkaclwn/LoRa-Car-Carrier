@@ -7,6 +7,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.bluetooth.BluetoothDevice;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -21,13 +22,13 @@ import android.os.Message;
 import android.os.Messenger;
 import android.os.PowerManager;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.util.Log;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
-import androidx.annotation.RequiresPermission;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
@@ -35,6 +36,9 @@ import androidx.preference.PreferenceManager;
 
 import com.radio.codec2talkie.MainActivity;
 import com.radio.codec2talkie.R;
+import com.radio.codec2talkie.connect.BleConnectActivity;
+import com.radio.codec2talkie.connect.BleGattWrapper;
+import com.radio.codec2talkie.connect.BleHandler;
 import com.radio.codec2talkie.protocol.message.TextMessage;
 import com.radio.codec2talkie.settings.PreferenceKeys;
 import com.radio.codec2talkie.storage.message.MessageItemActivity;
@@ -73,6 +77,14 @@ public class AppService extends Service {
 
     private static final int MAX_BOARD_LOGS = 250;
     private boolean voiceReady;
+    private boolean stopping;
+    private boolean destroyed;
+    private boolean leavingPtt;
+    private EncryptedCallPackets sessionPackets;
+    private BleReconnect reconnect;
+    private BluetoothDevice reconnectDevice;
+    private BleGattWrapper pendingGatt;
+    private final Handler bleEvents = new Handler(Looper.getMainLooper(), this::onBleEvent);
     private CallLink.State callState = CallLink.State.IDLE;
     private int callRadioInfo;
     private final ArrayDeque<String> boardLogs = new ArrayDeque<>();
@@ -105,7 +117,10 @@ public class AppService extends Service {
     }
 
     public void toggleVoiceChannel() {
-        if (_appWorker != null) _appWorker.toggleVoiceChannel();
+        if (voiceReady && _appWorker != null) {
+            leavingPtt = callState.isPtt();
+            _appWorker.toggleVoiceChannel();
+        }
     }
 
     public void togglePacketTest() {
@@ -118,6 +133,7 @@ public class AppService extends Service {
 
     private void updateCall(CallLink.State state) {
         callState = state;
+        if (state == CallLink.State.IDLE) leavingPtt = false;
         int text;
         switch (state) {
             case WAITING: text = R.string.loracar_channel_waiting; break;
@@ -136,6 +152,10 @@ public class AppService extends Service {
         return voiceReady;
     }
 
+    public int reconnectAttempt() {
+        return reconnect == null ? 0 : reconnect.attempt();
+    }
+
     private final IBinder _binder  = new AppServiceBinder();
 
     public class AppServiceBinder extends Binder {
@@ -145,6 +165,7 @@ public class AppService extends Service {
     }
 
     public String getTransportName() {
+        if (reconnect != null) return BleHandler.getName();
         if (_appWorker != null) {
             return _appWorker.getTransportName();
         } else {
@@ -192,8 +213,14 @@ public class AppService extends Service {
 
     public void stopRunning() {
         Log.i(TAG, "stopRunning()");
-        if (_appWorker != null)
+        if (stopping) return;
+        stopping = true;
+        cancelReconnect();
+        if (_appWorker != null) {
             _appWorker.stopRunning();
+        } else {
+            _onProcess.sendEmptyMessage(AppMessage.EV_DISCONNECTED.toInt());
+        }
     }
 
     @Override
@@ -252,12 +279,11 @@ public class AppService extends Service {
             }
 
             isRunning = true;
+            stopping = false;
 
             transportType = (TransportFactory.TransportType) extras.get("transportType");
             assert transportType != null;
-            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                startAppWorker(transportType);
-            }
+            startAppWorker();
 
             Log.i(TAG, "App service started");
         }
@@ -267,6 +293,9 @@ public class AppService extends Service {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
+        stopping = true;
+        cancelReconnect();
         if (_appWorker != null) _appWorker.stopRunning();
         if (_serviceWakeLock != null && _serviceWakeLock.isHeld()) _serviceWakeLock.release();
         _serviceWakeLock = null;
@@ -275,90 +304,188 @@ public class AppService extends Service {
         super.onDestroy();
     }
 
-    @RequiresPermission(Manifest.permission.RECORD_AUDIO)
-    private void startAppWorker(TransportFactory.TransportType transportType) {
+    private boolean hasLinkPermissions() {
+        return ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                && (transportType != TransportFactory.TransportType.BLE || Build.VERSION.SDK_INT < 31
+                || ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED);
+    }
+
+    private boolean recoverLostBle() {
+        if (stopping || _appWorker == null || transportType != TransportFactory.TransportType.BLE) return false;
+        BleGattWrapper old = BleHandler.getGatt();
+        BluetoothDevice device = old == null ? null : old.lostDevice();
+        if (device == null || !hasLinkPermissions()) return false;
+        if (reconnect == null) {
+            reconnect = new BleReconnect(SystemClock.elapsedRealtime(), leavingPtt ? CallLink.State.IDLE : callState);
+            reconnectDevice = device;
+            // Keep the authenticated packet replay window while rebuilding the transport.
+            sessionPackets = _appWorker.sessionPackets();
+        }
+        _appWorker = null;
+        BleHandler.setGatt(null);
+        callState = CallLink.State.IDLE;
+        voiceReady = false;
+        scheduleReconnect();
+        return true;
+    }
+
+    private void clearAttempt() {
+        bleEvents.removeCallbacksAndMessages(null);
+        if (pendingGatt != null) pendingGatt.close();
+        pendingGatt = null;
+    }
+
+    private void cancelReconnect() {
+        clearAttempt();
+        reconnect = null;
+        reconnectDevice = null;
+        sessionPackets = null;
+    }
+
+    private void scheduleReconnect() {
+        clearAttempt();
+        if (stopping || reconnect == null) return;
+        int delay = reconnect.nextDelay(SystemClock.elapsedRealtime());
+        if (delay < 0 || !hasLinkPermissions()) {
+            cancelReconnect();
+            _onProcess.sendEmptyMessage(AppMessage.EV_DISCONNECTED.toInt());
+            return;
+        }
+        int attempt = reconnect.attempt();
+        String text = getString(R.string.loracar_reconnecting, attempt);
+        appendBoardLog(text);
+        _notificationManager.notify(SERVICE_NOTIFICATION_ID, buildServiceNotification(text, R.drawable.ic_app_action));
+        _onProcess.obtainMessage(AppMessage.EV_RECONNECTING.toInt(), attempt, 0).sendToTarget();
+        bleEvents.postDelayed(this::connectAgain, delay);
+    }
+
+    private void connectAgain() {
+        if (stopping || reconnect == null) return;
+        long timeout = reconnect.timeout(SystemClock.elapsedRealtime());
+        if (timeout == 0 || !hasLinkPermissions()) {
+            scheduleReconnect();
+            return;
+        }
+        pendingGatt = new BleGattWrapper(getApplicationContext(), bleEvents);
+        bleEvents.postDelayed(this::scheduleReconnect, timeout);
+        pendingGatt.connect(reconnectDevice);
+    }
+
+    private boolean onBleEvent(Message message) {
+        // A callback posted just before a timeout must not adopt a newer connection.
+        if (stopping || pendingGatt == null || message.obj != pendingGatt) return true;
+        if (message.what == BleConnectActivity.BT_SERVICES_DISCOVERED && pendingGatt.isReady()
+                && reconnect.timeout(SystemClock.elapsedRealtime()) > 0) {
+            bleEvents.removeCallbacksAndMessages(null);
+            BleHandler.setGatt(pendingGatt);
+            pendingGatt = null;
+            startAppWorker();
+        } else {
+            scheduleReconnect();
+        }
+        return true;
+    }
+
+    @SuppressLint("MissingPermission")
+    private void startAppWorker() {
 
         try {
+            if (!hasLinkPermissions()) throw new IOException("Missing permission for the voice link");
             Log.i(TAG, "Started app worker: " + transportType.toString());
 
-            _appWorker = new AppWorker(transportType, _onProcess, getApplicationContext());
+            if (transportType == TransportFactory.TransportType.BLE && BleHandler.getGatt() == null) {
+                throw new IOException("No selected Bluetooth device");
+            }
+            _appWorker = new AppWorker(transportType, _onProcess, getApplicationContext(), sessionPackets);
             _appWorker.start();
 
-        } catch (IOException e) {
-            e.printStackTrace();
+        } catch (IOException | RuntimeException e) {
+            Log.e(TAG, "Could not start voice link", e);
+            if (transportType == TransportFactory.TransportType.BLE && BleHandler.getGatt() != null) {
+                BleHandler.getGatt().close();
+            }
             Toast.makeText(AppService.this, R.string.worker_failed_to_start_processing, Toast.LENGTH_LONG).show();
             _onProcess.sendEmptyMessage(AppMessage.EV_DISCONNECTED.toInt());
         }
     }
 
-    private void deliverToParent(Message msg) throws RemoteException {
+    private void deliverToParent(Message msg) {
         if (_callbackMessenger != null) {
             Message sendMsg = new Message();
             sendMsg.copyFrom(msg);
-            _callbackMessenger.send(sendMsg);
+            try {
+                _callbackMessenger.send(sendMsg);
+            } catch (RemoteException unavailable) {
+                _callbackMessenger = null;
+            }
         }
     }
 
     private final Handler _onProcess = new Handler(Objects.requireNonNull(Looper.myLooper())) {
         @Override
         public void handleMessage(@NonNull Message msg) {
-            try {
-                deliverToParent(msg);
-
-                switch (AppMessage.values()[msg.what]) {
-                    case EV_CONNECTED:
-                        clearBoardLogs();
-                        voiceReady = true;
-                        break;
-                    case EV_BOARD_LOG:
-                        appendBoardLog((String) msg.obj);
-                        break;
-                    case EV_CALL_STATE:
-                        callRadioInfo = msg.arg2;
-                        updateCall(CallLink.State.values()[msg.arg1]);
-                        break;
-                    case EV_DISCONNECTED:
-                        callState = CallLink.State.IDLE;
-                        voiceReady = false;
-                        isRunning = false;
-                        _appWorker = null;
-                        _tracker.stopTracking();
-                        if (_serviceWakeLock != null && _serviceWakeLock.isHeld()) _serviceWakeLock.release();
-                        _serviceWakeLock = null;
-                        stopForeground(true);
-                        stopSelf();
-                        break;
-                    case EV_VOICE_RECEIVED:
-                        showVoiceNotification(R.string.app_notifications_voice_title, R.string.app_notifications_voice_summary);
-                        break;
-                    case EV_TEXT_MESSAGE_RECEIVED:
-                        showMessageNotification(R.string.app_notifications_text_title, (String)msg.obj);
-                        break;
-                    case EV_LISTENING:
-                        hideVoiceNotification();
-                        break;
-                    case CMD_SEND_SINGLE_TRACKING:
-                        _tracker.sendPosition();
-                        break;
-                    case CMD_START_TRACKING:
-                        showServiceNotification(R.string.app_service_notif_text_tracking, R.drawable.ic_app_action);
-                        _tracker.startTracking();
-                        Message startedTrackingMessage = Message.obtain();
-                        startedTrackingMessage.what = AppMessage.EV_STARTED_TRACKING.toInt();
-                        deliverToParent(startedTrackingMessage);
-                        break;
-                    case CMD_STOP_TRACKING:
-                        showServiceNotification(R.string.app_service_notif_text_ptt_ready, R.drawable.ic_app_action);
-                        _tracker.stopTracking();
-                        Message stoppedTrackingMessage = Message.obtain();
-                        stoppedTrackingMessage.what = AppMessage.EV_STOPPED_TRACKING.toInt();
-                        deliverToParent(stoppedTrackingMessage);
-                        break;
-                    default:
-                        break;
-                }
-            } catch (RemoteException e) {
-                e.printStackTrace();
+            if (destroyed || !isRunning) return;
+            AppMessage event = AppMessage.values()[msg.what];
+            if (event == AppMessage.EV_DISCONNECTED && recoverLostBle()) return;
+            if (stopping && event != AppMessage.EV_DISCONNECTED) return;
+            deliverToParent(msg);
+            switch (event) {
+                case EV_CONNECTED:
+                    boolean rejoinPtt = reconnect != null && reconnect.rejoinPtt;
+                    if (reconnect == null) clearBoardLogs();
+                    cancelReconnect();
+                    voiceReady = true;
+                    updateCall(CallLink.State.IDLE);
+                    if (rejoinPtt) _appWorker.rejoinPtt();
+                    break;
+                case EV_BOARD_LOG:
+                    appendBoardLog((String) msg.obj);
+                    break;
+                case EV_CALL_STATE:
+                    callRadioInfo = msg.arg2;
+                    updateCall(CallLink.State.values()[msg.arg1]);
+                    break;
+                case EV_DISCONNECTED:
+                    cancelReconnect();
+                    if (transportType == TransportFactory.TransportType.BLE) BleHandler.setGatt(null);
+                    callState = CallLink.State.IDLE;
+                    voiceReady = false;
+                    isRunning = false;
+                    _appWorker = null;
+                    _tracker.stopTracking();
+                    if (_serviceWakeLock != null && _serviceWakeLock.isHeld()) _serviceWakeLock.release();
+                    _serviceWakeLock = null;
+                    stopForeground(true);
+                    stopSelf();
+                    break;
+                case EV_VOICE_RECEIVED:
+                    showVoiceNotification(R.string.app_notifications_voice_title, R.string.app_notifications_voice_summary);
+                    break;
+                case EV_TEXT_MESSAGE_RECEIVED:
+                    showMessageNotification(R.string.app_notifications_text_title, (String)msg.obj);
+                    break;
+                case EV_LISTENING:
+                    hideVoiceNotification();
+                    break;
+                case CMD_SEND_SINGLE_TRACKING:
+                    _tracker.sendPosition();
+                    break;
+                case CMD_START_TRACKING:
+                    showServiceNotification(R.string.app_service_notif_text_tracking, R.drawable.ic_app_action);
+                    _tracker.startTracking();
+                    Message startedTrackingMessage = Message.obtain();
+                    startedTrackingMessage.what = AppMessage.EV_STARTED_TRACKING.toInt();
+                    deliverToParent(startedTrackingMessage);
+                    break;
+                case CMD_STOP_TRACKING:
+                    showServiceNotification(R.string.app_service_notif_text_ptt_ready, R.drawable.ic_app_action);
+                    _tracker.stopTracking();
+                    Message stoppedTrackingMessage = Message.obtain();
+                    stoppedTrackingMessage.what = AppMessage.EV_STOPPED_TRACKING.toInt();
+                    deliverToParent(stoppedTrackingMessage);
+                    break;
+                default:
+                    break;
             }
         }
     };

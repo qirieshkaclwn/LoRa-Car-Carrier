@@ -5,6 +5,8 @@
     <string name="loracar_radio_error">Ошибка связи</string>
     <string name="loracar_permissions">Для связи нужны Bluetooth и микрофон</string>
     <string name="loracar_connecting">Подключение…</string>
+    <string name="loracar_reconnecting">Восстанавливаю связь с платой · попытка %1$d</string>
+    <string name="loracar_cancel_reconnect">Отменить подключение</string>
     <string name="loracar_no_device">Плата не выбрана</string>
     <string name="loracar_sending">Передача</string>
     <string name="loracar_ptt_hint">Удерживай, чтобы говорить</string>

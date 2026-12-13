@@ -46,9 +46,13 @@ public class BleConnectActivity extends AppCompatActivity {
     private ArrayAdapter<String> devices;
 
     private final Handler events = new Handler(Looper.getMainLooper(), message -> {
-        if (pending == null || isFinishing() || isDestroyed()) return true;
+        if (pending == null || message.obj != pending || isFinishing() || isDestroyed()) return true;
         switch (message.what) {
             case BT_SERVICES_DISCOVERED:
+                if (!pending.isReady()) {
+                    connectionFailed();
+                    break;
+                }
                 BleHandler.setGatt(pending);
                 BleHandler.setName(selected);
                 pending = null;

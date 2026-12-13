@@ -43,10 +43,12 @@ public final class OtaFlasher {
     private void runFlash() {
         try {
             if (!gatt.beginOta(transfer)) throw new IOException("Обновление платы недоступно");
+            boolean rebooting = false;
             try {
                 loadAndFlash();
+                rebooting = true;
             } finally {
-                gatt.endOta(transfer);
+                gatt.endOta(transfer, rebooting);
             }
         } catch (Exception error) {
             listener.onError(error.getMessage() == null ? "Ошибка OTA" : error.getMessage());

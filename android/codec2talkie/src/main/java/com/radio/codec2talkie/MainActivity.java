@@ -130,10 +130,13 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
             case EV_CONNECTED:
                 ready = true;
                 starting = false;
-                lastBoardLogs.clear();
-                refreshBoardLogsView();
+                if (service != null) setDeviceName(service.getTransportName());
                 showState(getString(R.string.loracar_ready), RECEIVE);
                 updateControls();
+                break;
+            case EV_RECONNECTING:
+                appendBoardLogLine(getString(R.string.loracar_reconnecting, message.arg1));
+                showReconnecting(message.arg1);
                 break;
             case EV_BOARD_LOG:
                 appendBoardLogLine((String) message.obj);
@@ -315,6 +318,8 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
                 .putExtra("transportType", TransportFactory.TransportType.BLE)
                 .putExtra("callback", new Messenger(handler));
         if (newSession) {
+            lastBoardLogs.clear();
+            refreshBoardLogsView();
             ContextCompat.startForegroundService(this, intent);
         } else {
             startService(intent);
@@ -327,11 +332,14 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     @Override
     public void onServiceConnected(ComponentName name, IBinder binder) {
         service = ((AppService.AppServiceBinder) binder).getService();
-        lastBoardLogs.clear();
-        lastBoardLogs.addAll(service.getBoardLogs());
-        refreshBoardLogsView();
+        syncBoardLogs();
+        if (service.reconnectAttempt() > 0) {
+            showReconnecting(service.reconnectAttempt());
+            return;
+        }
         if (AppService.isRunning && service.isVoiceReady()) {
             ready = true;
+            starting = false;
             setDeviceName(service.getTransportName());
             callState = service.getCallState();
             setCallRadioInfo(service.getCallRadioInfo());
@@ -345,7 +353,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         clearSession();
     }
 
-    private void clearSession() {
+    private void resetChannelUi() {
         ready = false;
         starting = false;
         callState = CallLink.State.IDLE;
@@ -353,6 +361,20 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         activeBwKhz = 125;
         pttTestTransmitting = false;
         packetTestRunning = false;
+        packetTestResult.setVisibility(View.GONE);
+        call.setPressed(false);
+        signal.setText(radioSummary());
+    }
+
+    private void showReconnecting(int attempt) {
+        resetChannelUi();
+        if (service != null) setDeviceName(service.getTransportName());
+        showState(getString(R.string.loracar_reconnecting, attempt), ADVISE);
+        updateControls();
+    }
+
+    private void clearSession() {
+        resetChannelUi();
         stopping = false;
         if (bound) {
             unbindService(this);
@@ -361,7 +383,6 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         service = null;
         stopService(new Intent(this, AppService.class));
         deviceName.setText(R.string.loracar_no_device);
-        signal.setText(radioSummary());
         showState(getString(R.string.loracar_disconnected), MUTED);
         updateControls();
     }
@@ -650,8 +671,9 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
                 ? R.string.loracar_test_audio_enabled : R.string.loracar_test_audio);
         connect.setEnabled(!starting && !stopping && !inChannel && !otaRunning
                 && (service == null || AppService.isRunning));
-        connect.setText(service != null && AppService.isRunning
-                ? R.string.loracar_disconnect : R.string.loracar_connect);
+        connect.setText(service != null && service.reconnectAttempt() > 0
+                ? R.string.loracar_cancel_reconnect
+                : service != null && AppService.isRunning ? R.string.loracar_disconnect : R.string.loracar_connect);
         if (otaButton != null) {
             otaButton.setVisibility(ready ? View.VISIBLE : View.GONE);
             otaButton.setEnabled(ready && !stopping && !inChannel && !packetTestRunning && !otaRunning);
@@ -755,6 +777,12 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
             otaDialog.dismiss();
             otaDialog = null;
         }
+    }
+
+    private void syncBoardLogs() {
+        lastBoardLogs.clear();
+        if (service != null) lastBoardLogs.addAll(service.getBoardLogs());
+        refreshBoardLogsView();
     }
 
     private void appendBoardLogLine(String line) {

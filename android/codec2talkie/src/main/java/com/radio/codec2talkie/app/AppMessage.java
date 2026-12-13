@@ -38,7 +38,8 @@ public enum AppMessage {
     CMD_PTT_START(32),
     CMD_PTT_STOP(33),
     EV_BOARD_LOG(34),
-    CMD_REQUEST_BOARD_LOG(35);
+    CMD_REQUEST_BOARD_LOG(35),
+    EV_RECONNECTING(36);
 
     private final int _value;
 
