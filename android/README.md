@@ -30,4 +30,4 @@
 ./gradlew :codec2talkie:testDebugUnitTest
 ```
 
-Готовый APK находится в `codec2talkie/build/outputs/apk/debug/`. Сборка использует стандартную подпись Android debug. Исходный проект — [Codec2 Talkie 2.4](https://github.com/sh123/codec2_talkie/releases/tag/2.4). См. [README оригинала](README-upstream.md) и лицензии в исходниках.
+Готовый APK находится в `codec2talkie/build/outputs/apk/debug/`. Сборка использует стандартную подпись Android debug (в GitHub Actions можно задать секрет `SIGNING_KEYSTORE_BASE64`, чтобы релизы подписывались тем же ключом для автообновления). В приложении есть встроенное автообновление из GitHub Releases (проверяет `version.json` последнего релиза и проверяет SHA-256 перед установкой — нажатие на номер версии в правом верхнем углу проверяет или запускает обновление). Исходный проект — [Codec2 Talkie 2.4](https://github.com/sh123/codec2_talkie/releases/tag/2.4). См. [README оригинала](README-upstream.md) и лицензии в исходниках.

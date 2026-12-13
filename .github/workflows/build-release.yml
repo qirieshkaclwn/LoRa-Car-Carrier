@@ -1,0 +1,129 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK, CMake and SDK 35
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+          echo "$ANDROID_HOME/cmake/3.22.1/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure APK signing keystore if secret is set
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > /tmp/loracar.keystore
+            echo "LORACAR_KEYSTORE_PATH=/tmp/loracar.keystore" >> "$GITHUB_ENV"
+            [ -n "$KEYSTORE_PASS" ] && echo "LORACAR_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            [ -n "$KEY_ALIAS" ] && echo "LORACAR_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            [ -n "$KEY_PASS" ] && echo "LORACAR_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run Android tests and assemble APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew :codec2talkie:testDebugUnitTest :codec2talkie:assembleDebug
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build ESP32-C3 firmware and run host tests
+        run: |
+          python -m pip install --upgrade pip platformio
+          pio run -d firmware -e esp32c3_sx1278_ble
+          python -m py_compile tools/pc-call-test.py
+          cd firmware
+          c++ -std=c++11 -Wall -Wextra -Werror -Iinclude test/kiss_test.cpp -o /tmp/loracar-kiss-test
+          /tmp/loracar-kiss-test
+          mkdir -p dist
+          ESPTOOL=$(find ~/.platformio/packages/tool-esptoolpy -name esptool.py | head -n1)
+          BOOT_APP0=$(find ~/.platformio/packages/framework-arduinoespressif32 -name boot_app0.bin | head -n1)
+          python "$ESPTOOL" --chip esp32c3 merge_bin -o dist/loracar-esp32c3-sx1278-full.bin \
+            --flash_mode dio --flash_freq 80m --flash_size 4MB \
+            0x0 .pio/build/esp32c3_sx1278_ble/bootloader.bin \
+            0x8000 .pio/build/esp32c3_sx1278_ble/partitions.bin \
+            0xe000 "$BOOT_APP0" \
+            0x10000 .pio/build/esp32c3_sx1278_ble/firmware.bin
+          sha256sum dist/loracar-esp32c3-sx1278-full.bin > dist/SHA256SUMS
+          sha256sum -c dist/SHA256SUMS
+
+      - name: Prepare release assets
+        id: meta
+        run: |
+          mkdir -p release-assets
+          VERSION_NAME=$(sed -n 's/.*versionName "\([^"]*\)".*/\1/p' android/codec2talkie/build.gradle | head -n1)
+          VERSION_CODE=$(sed -n 's/.*versionCode \([0-9]*\).*/\1/p' android/codec2talkie/build.gradle | head -n1)
+          APK_NAME="LoRa-Car-${VERSION_NAME}.apk"
+          cp android/codec2talkie/build/outputs/apk/debug/codec2talkie-debug.apk "release-assets/${APK_NAME}"
+          cp firmware/dist/loracar-esp32c3-sx1278-full.bin release-assets/
+          cp firmware/dist/SHA256SUMS release-assets/
+          APK_SHA256=$(sha256sum "release-assets/${APK_NAME}" | awk '{print $1}')
+          SHORT_SHA="${GITHUB_SHA::7}"
+          cat > release-assets/version.json <<EOF
+          {
+            "versionCode": ${VERSION_CODE},
+            "versionName": "${VERSION_NAME}",
+            "commit": "${SHORT_SHA}",
+            "apkName": "${APK_NAME}",
+            "apkUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION_NAME}/${APK_NAME}",
+            "apkSha256": "${APK_SHA256}",
+            "firmwareUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION_NAME}/loracar-esp32c3-sx1278-full.bin"
+          }
+          EOF
+          echo "tag=v${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: loracar-${{ steps.meta.outputs.version }}
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          NOTES="Auto-built release ${{ steps.meta.outputs.version }} (versionCode ${{ steps.meta.outputs.code }}, commit ${GITHUB_SHA::7})."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --latest --notes "$NOTES"
+          else
+            gh release create "$TAG" release-assets/* \
+              --target "$GITHUB_SHA" \
+              --title "LoRa Car ${{ steps.meta.outputs.version }}" \
+              --latest \
+              --notes "$NOTES"
+          fi

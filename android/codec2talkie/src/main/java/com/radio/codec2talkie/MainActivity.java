@@ -51,6 +51,7 @@ import androidx.preference.PreferenceManager;
 import com.radio.codec2talkie.app.AppMessage;
 import com.radio.codec2talkie.app.AudioFileDecoder;
 import com.radio.codec2talkie.app.AppService;
+import com.radio.codec2talkie.app.AppUpdater;
 import com.radio.codec2talkie.app.CallLink;
 import com.radio.codec2talkie.app.CallKeyStore;
 import com.radio.codec2talkie.app.TestAudioSource;
@@ -101,6 +102,9 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     private TextView deviceName;
     private TextView signal;
     private TextView channelMetrics;
+    private TextView versionLabel;
+    private AppUpdater.ReleaseInfo pendingUpdate;
+    private boolean updateBusy;
 
     private final Handler handler = new Handler(Looper.getMainLooper(), message -> {
         if (isDestroyed()) return true;
@@ -379,11 +383,14 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         header.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = label(getString(R.string.app_name), 36, TEXT, true);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
-        TextView version = label(getString(R.string.loracar_version, BuildConfig.VERSION_NAME),
+        versionLabel = label(getString(R.string.loracar_version, BuildConfig.VERSION_NAME),
                 14, MUTED, false);
-        version.setGravity(Gravity.END);
-        header.addView(version);
+        versionLabel.setGravity(Gravity.END);
+        versionLabel.setPadding(dp(8), dp(8), 0, dp(8));
+        versionLabel.setOnClickListener(view -> onVersionClicked());
+        header.addView(versionLabel);
         page.addView(header);
+        checkForUpdates(true);
 
         LinearLayout connection = column();
         connection.setPadding(dp(18), dp(17), dp(18), dp(14));
@@ -971,6 +978,88 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
             current.stop();
             current.shutdown();
         }
+    }
+
+    private void onVersionClicked() {
+        if (updateBusy) return;
+        if (pendingUpdate != null && pendingUpdate.versionCode > BuildConfig.VERSION_CODE) {
+            showUpdateDialog(pendingUpdate);
+        } else {
+            checkForUpdates(false);
+        }
+    }
+
+    private void checkForUpdates(boolean silent) {
+        if (updateBusy) return;
+        updateBusy = true;
+        if (!silent) {
+            Toast.makeText(this, R.string.loracar_update_checking, Toast.LENGTH_SHORT).show();
+        }
+        new Thread(() -> {
+            try {
+                AppUpdater.ReleaseInfo info = AppUpdater.fetchLatest();
+                runOnUiThread(() -> {
+                    updateBusy = false;
+                    if (isDestroyed()) return;
+                    if (info.versionCode > BuildConfig.VERSION_CODE) {
+                        pendingUpdate = info;
+                        versionLabel.setText(getString(R.string.loracar_update_badge, info.versionName));
+                        versionLabel.setTextColor(ADVISE);
+                        if (!silent) showUpdateDialog(info);
+                    } else if (!silent) {
+                        Toast.makeText(this, R.string.loracar_update_none, Toast.LENGTH_SHORT).show();
+                    }
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    updateBusy = false;
+                    if (!silent && !isDestroyed()) {
+                        Toast.makeText(this, R.string.loracar_update_failed, Toast.LENGTH_LONG).show();
+                    }
+                });
+            }
+        }, "loracar-update-check").start();
+    }
+
+    private void showUpdateDialog(AppUpdater.ReleaseInfo info) {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.loracar_update_title)
+                .setMessage(getString(R.string.loracar_update_message,
+                        info.versionName, BuildConfig.VERSION_NAME))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.loracar_update_install, (d, which) -> installUpdate(info))
+                .show();
+    }
+
+    private void installUpdate(AppUpdater.ReleaseInfo info) {
+        if (updateBusy) return;
+        if (!AppUpdater.canInstallPackages(this)) {
+            Toast.makeText(this, R.string.loracar_update_permission, Toast.LENGTH_LONG).show();
+            startActivity(AppUpdater.installPermissionIntent(this));
+            return;
+        }
+        updateBusy = true;
+        versionLabel.setText(R.string.loracar_update_downloading);
+        new Thread(() -> {
+            try {
+                File apk = AppUpdater.downloadAndVerify(getApplicationContext(), info);
+                runOnUiThread(() -> {
+                    updateBusy = false;
+                    if (isDestroyed()) return;
+                    versionLabel.setText(getString(R.string.loracar_update_badge, info.versionName));
+                    startActivity(AppUpdater.installIntent(this, apk));
+                });
+            } catch (Exception error) {
+                runOnUiThread(() -> {
+                    updateBusy = false;
+                    if (isDestroyed()) return;
+                    versionLabel.setText(pendingUpdate != null
+                            ? getString(R.string.loracar_update_badge, pendingUpdate.versionName)
+                            : getString(R.string.loracar_version, BuildConfig.VERSION_NAME));
+                    Toast.makeText(this, R.string.loracar_update_failed, Toast.LENGTH_LONG).show();
+                });
+            }
+        }, "loracar-update-download").start();
     }
 
     private void setDeviceName(String value) {

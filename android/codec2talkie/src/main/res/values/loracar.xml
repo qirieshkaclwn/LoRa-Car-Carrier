@@ -77,6 +77,15 @@
     <string name="loracar_settings_saved">Настройки связи сохранены</string>
     <string name="loracar_config_summary">%1$s МГц · SF%2$d · %3$d dBm · %4$s</string>
     <string name="loracar_version">v%1$s</string>
+    <string name="loracar_update_badge">Обновить → v%1$s</string>
+    <string name="loracar_update_checking">Проверка обновлений…</string>
+    <string name="loracar_update_title">Обновление LoRa Car</string>
+    <string name="loracar_update_message">Доступна новая версия %1$s (установлена %2$s).</string>
+    <string name="loracar_update_install">Скачать и обновить</string>
+    <string name="loracar_update_downloading">Загрузка обновления…</string>
+    <string name="loracar_update_none">Установлена последняя версия</string>
+    <string name="loracar_update_failed">Не удалось проверить или скачать обновление</string>
+    <string name="loracar_update_permission">Разреши установку из этого источника и нажми снова</string>
     <string name="loracar_test_audio">Тест: речь</string>
     <string name="loracar_test_audio_enabled">Тест: речь готова</string>
     <string name="loracar_test_audio_title">Тест речи</string>

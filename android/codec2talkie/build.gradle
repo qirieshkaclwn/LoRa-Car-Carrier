@@ -14,14 +14,34 @@ android {
         applicationId "ru.qirieshka.loracar"
         minSdkVersion 23
         targetSdkVersion 35
-        versionCode 24
-        versionName "6.0.0"
+        versionCode 25
+        versionName "6.1.0"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    def ciStorePath = System.getenv("LORACAR_KEYSTORE_PATH")
+    signingConfigs {
+        if (ciStorePath) {
+            ci {
+                storeFile file(ciStorePath)
+                storePassword System.getenv("LORACAR_KEYSTORE_PASSWORD") ?: "android"
+                keyAlias System.getenv("LORACAR_KEY_ALIAS") ?: "androiddebugkey"
+                keyPassword System.getenv("LORACAR_KEY_PASSWORD") ?: "android"
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (ciStorePath) {
+                signingConfig signingConfigs.ci
+            }
+        }
         release {
+            if (ciStorePath) {
+                signingConfig signingConfigs.ci
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }

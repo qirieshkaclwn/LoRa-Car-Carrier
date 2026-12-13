@@ -23,6 +23,7 @@ constexpr int PinMosi = 4;
 constexpr int PinMiso = 7;
 constexpr int PinDio0 = 6;
 constexpr int PinReset = 10;
+constexpr int PinLed = 8; // ESP32-C3 SuperMini blue status LED, active-low.
 
 constexpr uint32_t Bw125Hz = 125000;
 constexpr uint32_t Bw250Hz = 250000;
@@ -708,6 +709,30 @@ void serviceUsb() {
   }
 }
 
+bool ledOn = false;
+
+void setLed(bool on) {
+  if (on != ledOn) {
+    ledOn = on;
+    digitalWrite(PinLed, on ? LOW : HIGH);
+  }
+}
+
+void serviceLed() {
+  if (radioState == RadioState::Transmit) {
+    setLed(true);
+    return;
+  }
+  const uint32_t now = millis();
+  if (radioState == RadioState::Offline) {
+    setLed((now % 300U) < 150U);
+  } else if (handleOf(bleSession.load()) != NoConnection) {
+    setLed((now % 3000U) < 40U);
+  } else {
+    setLed((now % 1000U) < 80U);
+  }
+}
+
 void serviceIdleSleep() {
   if (handleOf(bleSession.load()) != NoConnection) {
     lastActivityAt = millis();
@@ -726,10 +751,12 @@ void serviceIdleSleep() {
   radio.standby();
   radio.sleep();
   SPI.end();
+  setLed(false);
   pinMode(PinNss, OUTPUT);
   digitalWrite(PinNss, HIGH);
   pinMode(PinReset, OUTPUT);
   digitalWrite(PinReset, HIGH);
+  gpio_hold_en(static_cast<gpio_num_t>(PinLed));
   gpio_hold_en(static_cast<gpio_num_t>(PinNss));
   gpio_hold_en(static_cast<gpio_num_t>(PinReset));
   gpio_deep_sleep_hold_en();
@@ -741,9 +768,12 @@ void serviceIdleSleep() {
 
 void setup() {
   setCpuFrequencyMhz(80);
+  gpio_hold_dis(static_cast<gpio_num_t>(PinLed));
   gpio_hold_dis(static_cast<gpio_num_t>(PinNss));
   gpio_hold_dis(static_cast<gpio_num_t>(PinReset));
   gpio_deep_sleep_hold_dis();
+  pinMode(PinLed, OUTPUT);
+  digitalWrite(PinLed, HIGH);
   Serial.begin(115200);
   Serial.setTxTimeoutMs(5);
   SPI.begin(PinSck, PinMiso, PinMosi, PinNss);
@@ -763,6 +793,7 @@ void loop() {
   serviceUsb();
   serviceBle();
   serviceIdleSleep();
+  serviceLed();
   const bool busy = radioState == RadioState::Transmit ||
       (bleInput && uxQueueMessagesWaiting(bleInput) > 0) ||
       (millis() - lastTrafficAt < ActiveLoopHoldMs);
