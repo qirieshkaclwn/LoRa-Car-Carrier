@@ -95,6 +95,13 @@ void talkieSignalAndConfiguration() {
   Bytes expectedConfig{kiss::SetHardware};
   expectedConfig.insert(expectedConfig.end(), config.begin(), config.end());
   assert(receive(parser, encode(kiss::SetHardware, config), 20) == std::vector<Bytes>{expectedConfig});
+
+  const char logLine[] = "PROFILE 433920000 Hz";
+  assert(receive(parser, encode(kiss::Log, {}), 1) == std::vector<Bytes>{{kiss::Log}});
+  const Bytes logPayload(logLine, logLine + sizeof(logLine) - 1);
+  Bytes expectedLog{kiss::Log};
+  expectedLog.insert(expectedLog.end(), logPayload.begin(), logPayload.end());
+  assert(receive(parser, encode(kiss::Log, logPayload), 20) == std::vector<Bytes>{expectedLog});
 }
 
 }  // namespace

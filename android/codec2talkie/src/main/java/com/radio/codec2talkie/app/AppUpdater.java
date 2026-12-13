@@ -39,14 +39,24 @@ public final class AppUpdater {
         public final String apkUrl;
         public final String apkSha256;
         public final String commit;
+        public final String firmwareUrl;
+        public final String firmwareSha256;
 
         public ReleaseInfo(int versionCode, String versionName, String apkUrl,
                            String apkSha256, String commit) {
+            this(versionCode, versionName, apkUrl, apkSha256, commit, "", "");
+        }
+
+        public ReleaseInfo(int versionCode, String versionName, String apkUrl,
+                           String apkSha256, String commit,
+                           String firmwareUrl, String firmwareSha256) {
             this.versionCode = versionCode;
             this.versionName = versionName;
             this.apkUrl = apkUrl;
             this.apkSha256 = apkSha256;
             this.commit = commit;
+            this.firmwareUrl = firmwareUrl;
+            this.firmwareSha256 = firmwareSha256;
         }
     }
 
@@ -80,6 +90,8 @@ public final class AppUpdater {
         String apkUrl = matchField(STRING_FIELD, "apkUrl", json);
         String apkSha256 = matchField(STRING_FIELD, "apkSha256", json);
         String commit = matchField(STRING_FIELD, "commit", json);
+        String firmwareUrl = matchField(STRING_FIELD, "firmwareUrl", json);
+        String firmwareSha256 = matchField(STRING_FIELD, "firmwareSha256", json);
         if (codeRaw == null || versionName == null || apkUrl == null) {
             throw new IOException("Invalid release manifest");
         }
@@ -92,19 +104,40 @@ public final class AppUpdater {
         if (!apkUrl.startsWith("https://")) {
             throw new IOException("Insecure APK URL");
         }
+        if (firmwareUrl != null && !firmwareUrl.isEmpty() && !firmwareUrl.startsWith("https://")) {
+            throw new IOException("Insecure firmware URL");
+        }
         return new ReleaseInfo(code, versionName, apkUrl,
                 apkSha256 == null ? "" : apkSha256.toLowerCase(Locale.US),
-                commit == null ? "" : commit);
+                commit == null ? "" : commit,
+                firmwareUrl == null ? "" : firmwareUrl,
+                firmwareSha256 == null ? "" : firmwareSha256.toLowerCase(Locale.US));
     }
 
     public static File downloadAndVerify(Context context, ReleaseInfo info) throws IOException {
+        return downloadAndVerifyUrl(context, info.apkUrl, info.apkSha256, "update.apk", MAX_APK_BYTES);
+    }
+
+    public static File downloadAndVerifyFirmware(Context context, ReleaseInfo info) throws IOException {
+        if (info.firmwareUrl == null || info.firmwareUrl.isEmpty()) {
+            throw new IOException("Firmware URL missing in release manifest");
+        }
+        return downloadAndVerifyUrl(context, info.firmwareUrl, info.firmwareSha256,
+                "firmware.bin", OtaProtocol.MAX_FIRMWARE_BYTES);
+    }
+
+    private static File downloadAndVerifyUrl(Context context, String url, String expectedSha256,
+                                             String fileName, int maxBytes) throws IOException {
+        if (expectedSha256 == null || !expectedSha256.matches("[0-9a-fA-F]{64}")) {
+            throw new IOException("В манифесте нет корректной суммы SHA-256 для " + fileName);
+        }
         File dir = new File(context.getCacheDir(), "updates");
         if (!dir.exists() && !dir.mkdirs()) throw new IOException("Cannot create update dir");
-        File part = new File(dir, "update.apk.part");
-        File target = new File(dir, "update.apk");
+        File part = new File(dir, fileName + ".part");
+        File target = new File(dir, fileName);
         if (part.exists()) part.delete();
 
-        HttpURLConnection conn = openFollowingRedirects(info.apkUrl);
+        HttpURLConnection conn = openFollowingRedirects(url);
         try {
             if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) {
                 throw new IOException("HTTP " + conn.getResponseCode());
@@ -117,23 +150,23 @@ public final class AppUpdater {
                 int n;
                 while ((n = in.read(buf)) >= 0) {
                     total += n;
-                    if (total > MAX_APK_BYTES) throw new IOException("APK too large");
+                    if (total > maxBytes) throw new IOException("Download too large");
                     sha256.update(buf, 0, n);
                     out.write(buf, 0, n);
                 }
             }
             String actualHash = toHex(sha256.digest());
-            if (!info.apkSha256.isEmpty() && !info.apkSha256.equals(actualHash)) {
-                part.delete();
-                throw new IOException("APK checksum mismatch");
+            if (total == 0 || !actualHash.equalsIgnoreCase(expectedSha256)) {
+                throw new IOException("Checksum mismatch");
             }
             if (target.exists()) target.delete();
-            if (!part.renameTo(target)) throw new IOException("Cannot stage APK");
+            if (!part.renameTo(target)) throw new IOException("Cannot stage downloaded file");
             return target;
         } catch (NoSuchAlgorithmException impossible) {
             throw new IOException(impossible);
         } finally {
             conn.disconnect();
+            if (part.exists()) part.delete();
         }
     }
 

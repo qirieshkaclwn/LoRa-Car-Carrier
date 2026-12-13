@@ -10,6 +10,18 @@ import java.util.Arrays;
 
 public class EncryptedCallPacketsTest {
     @Test
+    public void matchesPcV8PingAndRejectsV7() throws Exception {
+        byte[] key = new byte[32];
+        for (int i = 0; i < key.length; i++) key[i] = (byte) i;
+        EncryptedCallPackets packets = new EncryptedCallPackets(key);
+        byte[] ping = {0x12, 0x34, 0x56, 0, 0, 1, 16, 8, 0, 0, 4};
+        org.junit.Assert.assertEquals("12345600000195aaac33f4fd35e518", AppUpdater.toHex(packets.seal(ping)));
+        byte[] legacy = {0x12, 0x34, 0x56, 0, 0, 1, (byte) 0x82, 0x14, (byte) 0xb3,
+                (byte) 0xc2, (byte) 0x8c, 0x46, 0x19, (byte) 0xd8, 0x3d};
+        assertNull(packets.open(legacy));
+    }
+
+    @Test
     public void roundTripAndReplayProtection() throws Exception {
         byte[] key = new byte[32];
         Arrays.fill(key, (byte) 0x42);

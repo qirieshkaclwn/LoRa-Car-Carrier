@@ -36,7 +36,9 @@ public enum AppMessage {
     CMD_TOGGLE_PACKET_TEST(30),
     EV_PACKET_TEST(31),
     CMD_PTT_START(32),
-    CMD_PTT_STOP(33);
+    CMD_PTT_STOP(33),
+    EV_BOARD_LOG(34),
+    CMD_REQUEST_BOARD_LOG(35);
 
     private final int _value;
 

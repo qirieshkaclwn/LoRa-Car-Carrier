@@ -135,24 +135,33 @@ public class AppWorker extends Thread {
             callLink = new CallLink(new CallLink.Wire() {
                 @Override public void send(byte[] packet) throws IOException {
                     try {
-                        _protocol.sendData(null, null, null, encrypted ? callPackets.seal(packet) : packet);
+                        int type = packet.length > 6 ? (packet[6] & 0xff) : -1;
+                        int s24 = packet.length >= 3 ? (((packet[0] & 0xff) << 16) | ((packet[1] & 0xff) << 8) | (packet[2] & 0xff)) : -1;
+                        byte[] wireBytes = encrypted ? callPackets.seal(packet) : packet;
+                        Log.i(TAG, "TX type=" + type + " s24=" + Integer.toHexString(s24)
+                                + " len=" + wireBytes.length + " enc=" + encrypted);
+                        _protocol.sendData(null, null, null, wireBytes);
                     } catch (GeneralSecurityException error) {
                         throw new IOException("Could not authenticate the packet", error);
                     }
                 }
                 @Override public void play(byte[] voice, CallLink.VoiceCodec codec) {
+                    Log.i(TAG, "PLAY codec=" + codec + " len=" + voice.length);
                     callAudio.play(voice, codec);
                 }
                 @Override public byte[] takeVoice(CallLink.VoiceCodec codec) {
                     return callAudio.takeVoice(codec);
                 }
                 @Override public void stateChanged(CallLink.State state) {
+                    Log.i(TAG, "STATE " + state + " bw=" + callLink.bandwidthHz());
                     updateCallState(state);
                 }
                 @Override public void setBandwidth(int bandwidthHz) throws IOException {
+                    Log.i(TAG, "SET_BW " + bandwidthHz);
                     ((Kiss)_protocol).setRadioBandwidth(bandwidthHz);
                 }
                 @Override public void bandwidthChanged(int bandwidthHz) {
+                    Log.i(TAG, "BW_CHANGED " + bandwidthHz);
                     sendCallStateMessage(callLink.state());
                 }
             }, encrypted, pttMode, pttHighRate, bwMode);
@@ -279,6 +288,13 @@ public class AppWorker extends Thread {
         if (handler != null && callLink != null) {
             handler.sendMessage(handler.obtainMessage(
                     talking ? AppMessage.CMD_PTT_START.toInt() : AppMessage.CMD_PTT_STOP.toInt()));
+        }
+    }
+
+    public void requestBoardStatus() {
+        Handler handler = _onMessageReceived;
+        if (handler != null) {
+            handler.sendEmptyMessage(AppMessage.CMD_REQUEST_BOARD_LOG.toInt());
         }
     }
 
@@ -467,7 +483,16 @@ public class AppWorker extends Thread {
                             && callPackets.hasSeenNonce(audioFrame);
                     byte[] packet = callPackets == null ? audioFrame
                             : callPackets.open(audioFrame, diagnosticReplay);
-                    if (packet != null) callLink.receive(packet, SystemClock.elapsedRealtime(), diagnosticReplay);
+                    if (packet == null) {
+                        Log.w(TAG, "RX drop key/hmac/replay rawLen=" + audioFrame.length);
+                    } else {
+                        int type = packet.length > 6 ? (packet[6] & 0xff) : -1;
+                        int s24 = packet.length >= 3 ? (((packet[0] & 0xff) << 16) | ((packet[1] & 0xff) << 8) | (packet[2] & 0xff)) : -1;
+                        Log.i(TAG, "RX type=" + type + " s24=" + Integer.toHexString(s24)
+                                + " len=" + packet.length + " state=" + callLink.state()
+                                + " bw=" + callLink.bandwidthHz());
+                        callLink.receive(packet, SystemClock.elapsedRealtime(), diagnosticReplay);
+                    }
                 } catch (IOException error) {
                     callReceiveError = error;
                 } catch (GeneralSecurityException error) {
@@ -508,6 +533,7 @@ public class AppWorker extends Thread {
 
         @Override
         protected void onReceiveSignalLevel(short rssi, short snr) {
+            Log.i(TAG, "RX_SIGNAL rssi=" + rssi + " snr=" + snr);
             if (callLink != null) callLink.noteSignal(rssi, snr);
             sendRxRadioLevelUpdate(rssi, snr);
         }
@@ -519,8 +545,10 @@ public class AppWorker extends Thread {
 
         @Override
         protected void onReceiveLog(String logData) {
-            Log.i(TAG, "RX-LOG: " + logData);
+            Log.i("LoRaBoardLog", logData);
             storeLogData(logData, false);
+            Message msg = _onWorkerStateChanged.obtainMessage(AppMessage.EV_BOARD_LOG.toInt(), logData);
+            msg.sendToTarget();
         }
 
         @Override
@@ -752,6 +780,9 @@ public class AppWorker extends Thread {
                     break;
                 case CMD_PTT_STOP:
                     if (!callLink.isTesting()) callLink.setPttTalking(false, SystemClock.elapsedRealtime());
+                    break;
+                case CMD_REQUEST_BOARD_LOG:
+                    if (_protocol instanceof Kiss) ((Kiss) _protocol).requestBoardStatus();
                     break;
                 case CMD_QUIT:
                     quitProcessing();

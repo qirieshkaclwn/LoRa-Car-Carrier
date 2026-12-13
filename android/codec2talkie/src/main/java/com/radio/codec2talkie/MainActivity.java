@@ -33,6 +33,7 @@ import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -54,16 +55,22 @@ import com.radio.codec2talkie.app.AppService;
 import com.radio.codec2talkie.app.AppUpdater;
 import com.radio.codec2talkie.app.CallLink;
 import com.radio.codec2talkie.app.CallKeyStore;
+import com.radio.codec2talkie.app.OtaFlasher;
+import com.radio.codec2talkie.app.OtaProtocol;
 import com.radio.codec2talkie.app.TestAudioSource;
 import com.radio.codec2talkie.connect.BleConnectActivity;
+import com.radio.codec2talkie.connect.BleGattWrapper;
+import com.radio.codec2talkie.connect.BleHandler;
 import com.radio.codec2talkie.settings.PreferenceKeys;
 import com.radio.codec2talkie.transport.TransportFactory;
 
 import java.io.File;
 import java.io.IOException;
 import java.security.GeneralSecurityException;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
@@ -96,6 +103,17 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     private TextToSpeech testTts;
     private Button packetTestButton;
     private TextView packetTestResult;
+    private Button boardLogsButton;
+    private AlertDialog boardLogsDialog;
+    private TextView boardLogsText;
+    private ScrollView boardLogsScroll;
+    private Button boardLogsStatusButton;
+    private Button otaButton;
+    private boolean otaRunning;
+    private OtaFlasher activeOtaFlasher;
+    private AlertDialog otaDialog;
+    private final ArrayList<String> lastBoardLogs = new ArrayList<>();
+    private final SimpleDateFormat boardLogClock = new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
     private boolean packetTestRunning;
     private boolean starting;
     private TextView radioState;
@@ -112,8 +130,13 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
             case EV_CONNECTED:
                 ready = true;
                 starting = false;
+                lastBoardLogs.clear();
+                refreshBoardLogsView();
                 showState(getString(R.string.loracar_ready), RECEIVE);
                 updateControls();
+                break;
+            case EV_BOARD_LOG:
+                appendBoardLogLine((String) message.obj);
                 break;
             case EV_DISCONNECTED:
                 clearSession();
@@ -121,12 +144,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
             case EV_CALL_STATE:
                 if (!callState.isActive()) channelMetrics.setText(R.string.loracar_channel_measuring);
                 callState = CallLink.State.values()[message.arg1];
-                int codecIndex = message.arg2 & 0xff;
-                CallLink.VoiceCodec[] codecs = CallLink.VoiceCodec.values();
-                activeCodec = codecIndex >= 0 && codecIndex < codecs.length
-                        ? codecs[codecIndex] : CallLink.VoiceCodec.HIGH;
-                int bwCode = (message.arg2 >>> 8) & 0x03;
-                activeBwKhz = bwCode == 2 ? 500 : (bwCode == 1 ? 250 : 125);
+                setCallRadioInfo(message.arg2);
                 updateCallState();
                 break;
             case EV_PACKET_TEST:
@@ -309,10 +327,14 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     @Override
     public void onServiceConnected(ComponentName name, IBinder binder) {
         service = ((AppService.AppServiceBinder) binder).getService();
+        lastBoardLogs.clear();
+        lastBoardLogs.addAll(service.getBoardLogs());
+        refreshBoardLogsView();
         if (AppService.isRunning && service.isVoiceReady()) {
             ready = true;
             setDeviceName(service.getTransportName());
             callState = service.getCallState();
+            setCallRadioInfo(service.getCallRadioInfo());
             updateCallState();
         }
         updateControls();
@@ -358,6 +380,9 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
 
     @Override
     protected void onDestroy() {
+        if (activeOtaFlasher != null) activeOtaFlasher.cancel();
+        finishOtaUi();
+        if (boardLogsDialog != null) boardLogsDialog.dismiss();
         stopTestTts();
         handler.removeCallbacksAndMessages(null);
         if (bound) unbindService(this);
@@ -438,6 +463,20 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         packetTestResult = label("", 14, TEXT, false);
         packetTestResult.setVisibility(View.GONE);
         add(connection, packetTestResult, 6, -2);
+        boardLogsButton = new Button(this);
+        boardLogsButton.setAllCaps(false);
+        boardLogsButton.setTextColor(TEXT);
+        boardLogsButton.setBackgroundTintList(ColorStateList.valueOf(SURFACE));
+        boardLogsButton.setText(R.string.loracar_board_logs);
+        boardLogsButton.setOnClickListener(view -> showBoardLogsDialog());
+        add(connection, boardLogsButton, 4, dp(48));
+        otaButton = new Button(this);
+        otaButton.setAllCaps(false);
+        otaButton.setTextColor(TEXT);
+        otaButton.setBackgroundTintList(ColorStateList.valueOf(SURFACE));
+        otaButton.setText(R.string.loracar_ota_button);
+        otaButton.setOnClickListener(view -> confirmOtaFlash());
+        add(connection, otaButton, 4, dp(48));
 
         View space = new View(this);
         page.addView(space, new LinearLayout.LayoutParams(1, dp(20), 1f));
@@ -560,19 +599,21 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         return getString(R.string.loracar_codec_ptt, bitrate, activeBwKhz);
     }
 
-    private int pttBitrate() {
-        String sf = PreferenceManager.getDefaultSharedPreferences(this)
-                .getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_SF, "7");
-        return "8".equals(sf) ? 1300 : 3200;
+    private void setCallRadioInfo(int packed) {
+        int codecIndex = packed & 0xff;
+        CallLink.VoiceCodec[] codecs = CallLink.VoiceCodec.values();
+        activeCodec = codecIndex < codecs.length ? codecs[codecIndex] : CallLink.VoiceCodec.HIGH;
+        int bwCode = (packed >>> 8) & 0x03;
+        activeBwKhz = bwCode == 2 ? 500 : (bwCode == 1 ? 250 : 125);
     }
 
     private void updateControls() {
         boolean inChannel = callState != CallLink.State.IDLE;
         boolean pttActive = callState.isPtt();
         if (!pttActive) pttTestTransmitting = false;
-        call.setEnabled(ready && !stopping && !packetTestRunning);
+        call.setEnabled(ready && !stopping && !packetTestRunning && !otaRunning);
         packetTestButton.setVisibility(ready ? View.VISIBLE : View.GONE);
-        packetTestButton.setEnabled(!stopping && (!inChannel || packetTestRunning));
+        packetTestButton.setEnabled(!stopping && !otaRunning && (!inChannel || packetTestRunning));
         packetTestButton.setText(packetTestRunning ? R.string.loracar_packet_test_stop : R.string.loracar_packet_test);
         if (pttActive) {
             int buttonColor = callState == CallLink.State.PTT_TALKING
@@ -607,9 +648,211 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
                 && (service == null || !AppService.isRunning));
         testButton.setText(TestAudioSource.hasAudio()
                 ? R.string.loracar_test_audio_enabled : R.string.loracar_test_audio);
-        connect.setEnabled(!starting && !stopping && !inChannel && (service == null || AppService.isRunning));
+        connect.setEnabled(!starting && !stopping && !inChannel && !otaRunning
+                && (service == null || AppService.isRunning));
         connect.setText(service != null && AppService.isRunning
                 ? R.string.loracar_disconnect : R.string.loracar_connect);
+        if (otaButton != null) {
+            otaButton.setVisibility(ready ? View.VISIBLE : View.GONE);
+            otaButton.setEnabled(ready && !stopping && !inChannel && !packetTestRunning && !otaRunning);
+        }
+        boardLogsButton.setEnabled(!otaRunning);
+        if (boardLogsStatusButton != null) {
+            boardLogsStatusButton.setEnabled(ready && service != null && !stopping && !otaRunning);
+        }
+    }
+
+    private void confirmOtaFlash() {
+        if (!ready || otaRunning || callState != CallLink.State.IDLE || packetTestRunning) return;
+        BleGattWrapper gatt = BleHandler.getGatt();
+        if (gatt == null || !gatt.isOtaSupported()) {
+            Toast.makeText(this, R.string.loracar_ota_unsupported, Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (gatt.getOtaMaxPayload() < OtaProtocol.CONTROL_SIZE) {
+            Toast.makeText(this, R.string.loracar_ota_mtu, Toast.LENGTH_LONG).show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.loracar_ota_confirm_title)
+                .setMessage(R.string.loracar_ota_confirm_message)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.loracar_ota_start, (d, w) -> startOtaFlash(gatt))
+                .show();
+    }
+
+    private void startOtaFlash(BleGattWrapper gatt) {
+        if (!ready || stopping || otaRunning || packetTestRunning || callState != CallLink.State.IDLE
+                || gatt != BleHandler.getGatt() || !gatt.isOtaSupported()) return;
+        otaRunning = true;
+        updateControls();
+
+        LinearLayout body = column();
+        body.setPadding(dp(20), dp(12), dp(20), dp(8));
+        TextView statusText = label(getString(R.string.loracar_ota_preparing), 14, TEXT, false);
+        body.addView(statusText);
+        ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        bar.setProgress(0);
+        add(body, bar, 12, -2);
+
+        otaDialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.loracar_ota_title)
+                .setView(body)
+                .setCancelable(false)
+                .setNegativeButton(android.R.string.cancel, (d, w) -> {
+                    if (activeOtaFlasher != null) activeOtaFlasher.cancel();
+                })
+                .create();
+        otaDialog.show();
+
+        activeOtaFlasher = new OtaFlasher(this, gatt, new OtaFlasher.Listener() {
+            @Override public void onProgress(int writtenBytes, int totalBytes) {
+                runOnUiThread(() -> {
+                    if (isDestroyed() || !otaRunning) return;
+                    int pct = totalBytes > 0 ? Math.min(100, (int) (writtenBytes * 100L / totalBytes)) : 0;
+                    bar.setProgress(pct);
+                    if (writtenBytes == totalBytes && otaDialog != null) {
+                        otaDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
+                        statusText.setText(R.string.loracar_ota_finishing);
+                        return;
+                    }
+                    statusText.setText(getString(R.string.loracar_ota_progress,
+                            writtenBytes / 1024, Math.max(1, totalBytes / 1024), pct));
+                });
+            }
+
+            @Override public void onSuccess() {
+                runOnUiThread(() -> {
+                    if (isDestroyed()) return;
+                    finishOtaUi();
+                    Toast.makeText(MainActivity.this, R.string.loracar_ota_success, Toast.LENGTH_LONG).show();
+                    if (service != null) {
+                        stopping = true;
+                        service.stopRunning();
+                    }
+                    updateControls();
+                });
+            }
+
+            @Override public void onError(String message) {
+                runOnUiThread(() -> {
+                    if (isDestroyed()) return;
+                    finishOtaUi();
+                    Toast.makeText(MainActivity.this,
+                            getString(R.string.loracar_ota_failed, message), Toast.LENGTH_LONG).show();
+                    updateControls();
+                });
+            }
+        });
+        activeOtaFlasher.start();
+    }
+
+    private void finishOtaUi() {
+        otaRunning = false;
+        activeOtaFlasher = null;
+        if (otaDialog != null) {
+            otaDialog.dismiss();
+            otaDialog = null;
+        }
+    }
+
+    private void appendBoardLogLine(String line) {
+        if (line == null || line.isEmpty()) return;
+        if (lastBoardLogs.size() >= 250) lastBoardLogs.remove(0);
+        lastBoardLogs.add(boardLogClock.format(new Date()) + "  " + line);
+        refreshBoardLogsView();
+    }
+
+    private void refreshBoardLogsView() {
+        if (boardLogsText == null || boardLogsScroll == null) return;
+        if (lastBoardLogs.isEmpty()) {
+            boardLogsText.setText(R.string.loracar_board_logs_empty);
+            boardLogsText.setTextColor(MUTED);
+        } else {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < lastBoardLogs.size(); i++) {
+                if (i > 0) sb.append('\n');
+                sb.append(lastBoardLogs.get(i));
+            }
+            boardLogsText.setText(sb.toString());
+            boardLogsText.setTextColor(TEXT);
+            boardLogsScroll.post(() -> boardLogsScroll.fullScroll(View.FOCUS_DOWN));
+        }
+    }
+
+    private void showBoardLogsDialog() {
+        if (boardLogsDialog != null && boardLogsDialog.isShowing()) return;
+        if (service != null) {
+            lastBoardLogs.clear();
+            lastBoardLogs.addAll(service.getBoardLogs());
+        }
+        LinearLayout body = column();
+        body.setPadding(dp(16), dp(8), dp(16), dp(8));
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        boardLogsStatusButton = new Button(this);
+        boardLogsStatusButton.setAllCaps(false);
+        boardLogsStatusButton.setText(R.string.loracar_board_logs_status);
+        boardLogsStatusButton.setEnabled(ready && service != null && !stopping);
+        boardLogsStatusButton.setOnClickListener(v -> {
+            if (service != null && ready) service.requestBoardStatus();
+        });
+        Button copyBtn = new Button(this);
+        copyBtn.setAllCaps(false);
+        copyBtn.setText(R.string.loracar_board_logs_copy);
+        copyBtn.setOnClickListener(v -> {
+            if (lastBoardLogs.isEmpty()) return;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < lastBoardLogs.size(); i++) {
+                if (i > 0) sb.append('\n');
+                sb.append(lastBoardLogs.get(i));
+            }
+            ClipboardManager cb = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cb != null) {
+                cb.setPrimaryClip(ClipData.newPlainText("LoRaCar Board Logs", sb.toString()));
+                Toast.makeText(this, R.string.loracar_board_logs_copied, Toast.LENGTH_SHORT).show();
+            }
+        });
+        Button clearBtn = new Button(this);
+        clearBtn.setAllCaps(false);
+        clearBtn.setText(R.string.loracar_board_logs_clear);
+        clearBtn.setOnClickListener(v -> {
+            if (service != null) service.clearBoardLogs();
+            lastBoardLogs.clear();
+            refreshBoardLogsView();
+        });
+        LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(0, -2, 1f);
+        actions.addView(boardLogsStatusButton, btnParams);
+        actions.addView(copyBtn, btnParams);
+        actions.addView(clearBtn, btnParams);
+        body.addView(actions);
+
+        boardLogsScroll = new ScrollView(this);
+        boardLogsScroll.setBackground(paint(BACKGROUND, LINE, 10));
+        int pad = dp(10);
+        boardLogsText = new TextView(this);
+        boardLogsText.setPadding(pad, pad, pad, pad);
+        boardLogsText.setTextSize(12);
+        boardLogsText.setTypeface(Typeface.MONOSPACE);
+        boardLogsText.setTextIsSelectable(true);
+        boardLogsScroll.addView(boardLogsText);
+        add(body, boardLogsScroll, 8, dp(320));
+        refreshBoardLogsView();
+
+        boardLogsDialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.loracar_board_logs_title)
+                .setView(body)
+                .setPositiveButton(android.R.string.ok, null)
+                .create();
+        boardLogsDialog.setOnDismissListener(d -> {
+            boardLogsDialog = null;
+            boardLogsText = null;
+            boardLogsScroll = null;
+            boardLogsStatusButton = null;
+        });
+        boardLogsDialog.show();
     }
 
     private void showKeyDialog() {

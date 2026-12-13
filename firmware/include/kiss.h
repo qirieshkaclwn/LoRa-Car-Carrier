@@ -14,6 +14,7 @@ constexpr uint8_t EscapedEscape = 0xdd;
 constexpr uint8_t Data = 0x00;
 constexpr uint8_t SetHardware = 0x06;
 constexpr uint8_t SignalReport = 0x07;
+constexpr uint8_t Log = 0x0a;
 constexpr size_t MaxPayload = 255;
 constexpr size_t MaxEncoded = 2 * MaxPayload + 3;
 

@@ -5,11 +5,15 @@
 #include <Preferences.h>
 #include <RadioLib.h>
 #include <SPI.h>
+#include <Update.h>
 #include <driver/gpio.h>
 #include <esp_sleep.h>
+#include <mbedtls/sha256.h>
 
 #include <atomic>
 #include <cerrno>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -62,12 +66,18 @@ uint32_t bandwidthHzOf(const Profile& p) {
   return Bw125Hz;
 }
 
+constexpr char FirmwareVersion[] = "7.2.5";
 constexpr char ServiceUuid[] = "00000001-ba2a-46c9-ae49-01b0961f68bb";
 constexpr char WriteUuid[] = "00000002-ba2a-46c9-ae49-01b0961f68bb";
 constexpr char NotifyUuid[] = "00000003-ba2a-46c9-ae49-01b0961f68bb";
-constexpr uint16_t AttMtu = 185;
+constexpr char OtaUuid[] = "00000004-ba2a-46c9-ae49-01b0961f68bb";
+constexpr uint16_t KissAttMtu = 185;
+constexpr uint16_t AttMtu = 512;
 constexpr uint16_t DefaultAttMtu = 23;
 constexpr size_t BleQueueDepth = 16;
+constexpr size_t OtaQueueDepth = 12;
+constexpr size_t OtaMaxPacket = 508;
+constexpr uint32_t OtaIdleTimeoutMs = 15000;
 constexpr uint32_t MaxChunkAgeMs = 300;
 constexpr uint32_t BleIdleSleepMs = 60000;
 constexpr uint32_t ActiveLoopHoldMs = 2000;
@@ -78,13 +88,19 @@ struct BleChunk {
   uint32_t stream;
   uint32_t receivedAt;
   uint16_t size;
-  uint8_t data[AttMtu - 3];
+  uint8_t data[KissAttMtu - 3];
+};
+
+struct OtaPacket {
+  uint32_t session;
+  uint16_t size;
+  uint8_t data[OtaMaxPacket];
 };
 
 enum class RadioState { Offline, Receive, Transmit };
 
 Module radioModule(PinNss, PinDio0, PinReset, RADIOLIB_NC, SPI,
-                   SPISettings(2000000, MSBFIRST, SPI_MODE0));
+                   SPISettings(500000, MSBFIRST, SPI_MODE0));
 SX1278 radio(&radioModule);
 Preferences preferences;
 Profile profile;
@@ -101,18 +117,30 @@ uint32_t lastActivityAt = 0;
 uint32_t lastTrafficAt = 0;
 
 QueueHandle_t bleInput = nullptr;
+QueueHandle_t otaInput = nullptr;
 NimBLEServer* bleServer = nullptr;
 NimBLECharacteristic* bleNotify = nullptr;
+NimBLECharacteristic* bleOta = nullptr;
 char bleName[20]{};
 bool bleStarted = false;
 // The high 16 bits distinguish connections even if the controller reuses a handle.
 std::atomic<uint32_t> bleSession{NoConnection};
 std::atomic<uint32_t> notifySession{NoConnection};
+std::atomic<uint32_t> otaNotifySession{NoConnection};
 std::atomic<uint32_t> streamGeneration{0};
 std::atomic<uint32_t> missingChunks{0};
+std::atomic<bool> otaQueueOverflow{false};
 uint32_t observedSession = NoConnection;
 uint32_t observedStream = 0;
 kiss::Parser kissParser;
+bool otaActive = false;
+uint32_t otaSession = NoConnection;
+uint32_t otaExpectedSize = 0;
+uint32_t otaWritten = 0;
+uint32_t otaLastAcked = 0;
+uint32_t otaLastWriteAt = 0;
+uint8_t otaExpectedHash[32]{};
+mbedtls_sha256_context otaSha{};
 
 struct {
   uint32_t tx = 0;
@@ -124,6 +152,48 @@ struct {
   uint32_t oldChunks = 0;
 } stats;
 
+constexpr size_t LogHistoryLines = 48;
+constexpr size_t LogLineMaxLen = 170;
+struct LogEntry {
+  uint32_t seq = 0;
+  uint16_t len = 0;
+  char text[LogLineMaxLen]{};
+};
+LogEntry logHistory[LogHistoryLines];
+uint32_t nextLogSeq = 1;
+uint32_t sentLogSeq = 0;
+uint32_t bleLogStreamSession = NoConnection;
+uint32_t lastLogFlushAt = 0;
+
+void boardLog(const char* message) {
+  if (!message || !*message) {
+    return;
+  }
+  Serial.println(message);
+  LogEntry& entry = logHistory[(nextLogSeq - 1) % LogHistoryLines];
+  entry.seq = nextLogSeq++;
+  const uint32_t now = millis();
+  const int written = snprintf(entry.text, sizeof(entry.text), "[%lu.%lus] %s",
+                               static_cast<unsigned long>(now / 1000),
+                               static_cast<unsigned long>((now % 1000) / 100),
+                               message);
+  entry.len = written <= 0 ? 0
+      : static_cast<uint16_t>(min<size_t>(static_cast<size_t>(written), sizeof(entry.text) - 1));
+}
+
+void boardLogf(const char* fmt, ...) {
+  char buf[160];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, args);
+  va_end(args);
+  const size_t n = strlen(buf);
+  if (n > 0 && buf[n - 1] == '\n') {
+    buf[n - 1] = '\0';
+  }
+  boardLog(buf);
+}
+
 void status();
 
 uint16_t handleOf(uint32_t session) {
@@ -133,6 +203,7 @@ uint16_t handleOf(uint32_t session) {
 void changeSession(uint16_t handle) {
   const uint32_t previous = bleSession.load();
   notifySession.store(NoConnection);
+  otaNotifySession.store(NoConnection);
   bleSession.store(((previous & 0xffff0000U) + 0x10000U) | handle);
 }
 
@@ -186,14 +257,44 @@ class CharacteristicCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
+class OtaCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* characteristic, NimBLEConnInfo& peer) override {
+    const uint32_t session = bleSession.load();
+    if (handleOf(session) != peer.getConnHandle() || otaNotifySession.load() != session) {
+      return;
+    }
+    const NimBLEAttValue value = characteristic->getValue();
+    if (value.size() == 0 || value.size() > OtaMaxPacket || !otaInput) {
+      otaQueueOverflow.store(true);
+      return;
+    }
+    OtaPacket pkt{};
+    pkt.session = session;
+    pkt.size = static_cast<uint16_t>(value.size());
+    memcpy(pkt.data, value.data(), pkt.size);
+    if (xQueueSend(otaInput, &pkt, 0) != pdPASS) {
+      otaQueueOverflow.store(true);
+    }
+  }
+
+  void onSubscribe(NimBLECharacteristic*, NimBLEConnInfo& peer, uint16_t value) override {
+    const uint32_t session = bleSession.load();
+    if (handleOf(session) == peer.getConnHandle()) {
+      otaNotifySession.store((value & 1) ? session : NoConnection);
+    }
+  }
+};
+
 ServerCallbacks serverCallbacks;
 CharacteristicCallbacks characteristicCallbacks;
+OtaCallbacks otaCallbacks;
 
 bool startBle() {
   const auto id = static_cast<unsigned long>(ESP.getEfuseMac() >> 24) & 0xffffffUL;
   snprintf(bleName, sizeof(bleName), "LoRaCar-%06lX", id);
   bleInput = xQueueCreate(BleQueueDepth, sizeof(BleChunk));
-  if (!bleInput || !NimBLEDevice::init(bleName)) {
+  otaInput = xQueueCreate(OtaQueueDepth, sizeof(OtaPacket));
+  if (!bleInput || !otaInput || !NimBLEDevice::init(bleName)) {
     return false;
   }
   NimBLEDevice::setMTU(AttMtu);
@@ -208,13 +309,16 @@ bool startBle() {
     return false;
   }
   auto* input = service->createCharacteristic(WriteUuid,
-      NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR, AttMtu - 3);
-  bleNotify = service->createCharacteristic(NotifyUuid, NIMBLE_PROPERTY::NOTIFY, AttMtu - 3);
-  if (!input || !bleNotify) {
+      NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR, KissAttMtu - 3);
+  bleNotify = service->createCharacteristic(NotifyUuid, NIMBLE_PROPERTY::NOTIFY, KissAttMtu - 3);
+  bleOta = service->createCharacteristic(OtaUuid,
+      NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::NOTIFY, AttMtu - 3);
+  if (!input || !bleNotify || !bleOta) {
     return false;
   }
   input->setCallbacks(&characteristicCallbacks);
   bleNotify->setCallbacks(&characteristicCallbacks);
+  bleOta->setCallbacks(&otaCallbacks);
   if (!service->start()) {
     return false;
   }
@@ -236,8 +340,8 @@ bool notifyFrame(uint32_t session, uint8_t command, const uint8_t* data, size_t 
   uint8_t encoded[kiss::MaxEncoded];
   const size_t length = kiss::encode(command, data, size, encoded);
   const uint16_t peerMtu = bleServer->getPeerMTU(handleOf(session));
-  const size_t blockSize = (peerMtu >= DefaultAttMtu && peerMtu <= AttMtu
-                           ? peerMtu : DefaultAttMtu) - 3;
+  const uint16_t effectiveMtu = min(peerMtu, KissAttMtu);
+  const size_t blockSize = (effectiveMtu >= DefaultAttMtu ? effectiveMtu : DefaultAttMtu) - 3;
   for (size_t offset = 0; offset < length; offset += blockSize) {
     const size_t bytes = min(blockSize, length - offset);
     if (bleSession.load() != session || notifySession.load() != session ||
@@ -246,6 +350,20 @@ bool notifyFrame(uint32_t session, uint8_t command, const uint8_t* data, size_t 
     }
   }
   return length != 0;
+}
+
+bool sendOtaEvent(uint8_t code, uint32_t value) {
+  const uint32_t session = otaNotifySession.load();
+  if (!bleOta || handleOf(session) == NoConnection) {
+    return false;
+  }
+  uint8_t payload[5];
+  payload[0] = code;
+  payload[1] = static_cast<uint8_t>(value >> 24);
+  payload[2] = static_cast<uint8_t>(value >> 16);
+  payload[3] = static_cast<uint8_t>(value >> 8);
+  payload[4] = static_cast<uint8_t>(value);
+  return bleOta->notify(payload, sizeof(payload), handleOf(session));
 }
 
 bool validProfile(const Profile& candidate) {
@@ -260,7 +378,7 @@ bool validProfile(const Profile& candidate) {
 void loadProfile() {
   storageReady = preferences.begin("lora-car");
   if (!storageReady) {
-    Serial.println("NVS OPEN ERROR");
+    boardLog("NVS OPEN ERROR");
     return;
   }
   if (preferences.getBytesLength("profile") == sizeof(Profile)) {
@@ -275,13 +393,13 @@ void loadProfile() {
         return;
       }
     }
-    Serial.println("NVS INVALID PROFILE; defaults loaded");
+    boardLog("NVS INVALID PROFILE; defaults loaded");
   }
 }
 
 bool saveProfile(const Profile& candidate) {
   if (!storageReady) {
-    Serial.println("NVS SAVE ERROR; check STATUS before and after reboot");
+    boardLog("NVS SAVE ERROR; check STATUS before and after reboot");
     return false;
   }
   Profile stored;
@@ -293,20 +411,46 @@ bool saveProfile(const Profile& candidate) {
   if (preferences.putBytes("profile", &candidate, sizeof(candidate)) == sizeof(candidate)) {
     return true;
   }
-  Serial.println("NVS SAVE ERROR; check STATUS before and after reboot");
+  boardLog("NVS SAVE ERROR; check STATUS before and after reboot");
   return false;
 }
 
 bool startReceive() {
   const int16_t result = radio.startReceive();
   if (result != RADIOLIB_ERR_NONE) {
-    Serial.printf("RADIO RX START ERROR %d\n", result);
+    boardLogf("RADIO RX START ERROR %d", result);
     radioState = RadioState::Offline;
     lastRadioAttempt = millis();
     return false;
   }
   radioState = RadioState::Receive;
   return true;
+}
+
+uint8_t spiTransferReg(uint8_t addr, uint8_t value) {
+  digitalWrite(PinNss, LOW);
+  SPI.transfer(addr);
+  const uint8_t out = SPI.transfer(value);
+  digitalWrite(PinNss, HIGH);
+  return out;
+}
+
+void logSpiDiag() {
+  pinMode(PinReset, OUTPUT);
+  digitalWrite(PinReset, LOW);
+  delay(5);
+  digitalWrite(PinReset, HIGH);
+  delay(15);
+  pinMode(PinNss, OUTPUT);
+  digitalWrite(PinNss, HIGH);
+  SPI.begin(PinSck, PinMiso, PinMosi, PinNss);
+  SPI.beginTransaction(SPISettings(500000, MSBFIRST, SPI_MODE0));
+  const uint8_t ver = spiTransferReg(0x42, 0x00);
+  const uint8_t op1 = spiTransferReg(0x01, 0x00);
+  spiTransferReg(0x01 | 0x80, 0x80);
+  const uint8_t op2 = spiTransferReg(0x01, 0x00);
+  SPI.endTransaction();
+  boardLogf("SPI DIAG ver=0x%02X op1=0x%02X op2=0x%02X", ver, op1, op2);
 }
 
 bool configureRadio(const Profile& settings) {
@@ -320,22 +464,23 @@ bool configureRadio(const Profile& settings) {
     result = radio.setCRC(true);
   }
   if (result != RADIOLIB_ERR_NONE) {
-    Serial.printf("RADIO SX1278 INIT ERROR %d (check 3V3, SPI, reset and module)\n", result);
+    boardLogf("RADIO SX1278 INIT ERROR %d (check 3V3, SPI, reset and module)", result);
+    logSpiDiag();
     return false;
   }
   if (!startReceive()) {
     return false;
   }
-  Serial.printf("RADIO SX1278 RX READY %lu Hz SF%u BW%lu power=%d dBm\n",
-                static_cast<unsigned long>(settings.frequencyHz),
-                settings.spreadingFactor, static_cast<unsigned long>(bwHz / 1000),
-                settings.powerDbm);
+  boardLogf("RADIO SX1278 RX READY %lu Hz SF%u BW%lu power=%d dBm",
+            static_cast<unsigned long>(settings.frequencyHz),
+            settings.spreadingFactor, static_cast<unsigned long>(bwHz / 1000),
+            settings.powerDbm);
   return true;
 }
 
 uint32_t loraAirtimeUs(size_t bytes, uint8_t spreadingFactor, uint32_t bwHz) {
   // The supported profiles use an explicit header, CRC and SF7 or SF8 at
-  // 125 or 250 kHz, so the low-data-rate optimization term is zero.
+  // 125, 250 or 500 kHz, so the low-data-rate optimization term is zero.
   const uint32_t numerator = 8 * bytes - 4 * spreadingFactor + 44;
   const uint32_t denominator = 4 * spreadingFactor;
   const uint32_t payloadSymbols = 8 + ((numerator + denominator - 1) / denominator) * CodingRate;
@@ -355,7 +500,7 @@ void startTransmit(const uint8_t* data, size_t size) {
   const int16_t result = radio.startTransmit(data, size);
   if (result != RADIOLIB_ERR_NONE) {
     ++stats.txErrors;
-    Serial.printf("RADIO TX START ERROR %d\n", result);
+    boardLogf("RADIO TX START ERROR %d", result);
     configureRadio(profile);
     return;
   }
@@ -366,6 +511,9 @@ void startTransmit(const uint8_t* data, size_t size) {
 }
 
 void serviceRadio() {
+  if (otaActive) {
+    return;
+  }
   if (radioState == RadioState::Offline) {
     if (millis() - lastRadioAttempt >= 3000) {
       configureRadio(profile);
@@ -383,8 +531,8 @@ void serviceRadio() {
     const int16_t result = radio.finishTransmit();
     if (done && result == RADIOLIB_ERR_NONE) {
       ++stats.tx;
-      Serial.printf("TX #%lu bytes=%u airtime_us=%lu\n", static_cast<unsigned long>(stats.tx),
-                    static_cast<unsigned>(txSize), static_cast<unsigned long>(txAirtimeUs));
+      boardLogf("TX #%lu bytes=%u airtime_us=%lu", static_cast<unsigned long>(stats.tx),
+                static_cast<unsigned>(txSize), static_cast<unsigned long>(txAirtimeUs));
       if (hasPendingProfile) {
         hasPendingProfile = false;
         if (configureRadio(pendingProfile)) {
@@ -399,7 +547,7 @@ void serviceRadio() {
     } else {
       ++stats.txErrors;
       hasPendingProfile = false;
-      Serial.printf("RADIO TX ERROR timeout=%d result=%d\n", !done, result);
+      boardLogf("RADIO TX ERROR timeout=%d result=%d", !done, result);
       configureRadio(profile);
     }
     return;
@@ -413,7 +561,7 @@ void serviceRadio() {
   const int16_t result = radio.readData(data, sizeof(data));
   if (result != RADIOLIB_ERR_NONE || size == 0 || size > sizeof(data)) {
     ++stats.rxErrors;
-    Serial.printf("RADIO RX ERROR %d size=%u\n", result, static_cast<unsigned>(size));
+    boardLogf("RADIO RX ERROR %d size=%u", result, static_cast<unsigned>(size));
     return;
   }
   ++stats.rx;
@@ -430,13 +578,13 @@ void serviceRadio() {
   if (!notifyFrame(session, kiss::Data, data, size)) {
     ++stats.bleDrops;
   }
-  Serial.printf("RX #%lu bytes=%u RSSI=%.0f dBm SNR=%.2f dB\n",
-                static_cast<unsigned long>(stats.rx), static_cast<unsigned>(size), rssi, snr);
+  boardLogf("RX #%lu bytes=%u RSSI=%.0f dBm SNR=%.2f dB",
+            static_cast<unsigned long>(stats.rx), static_cast<unsigned>(size), rssi, snr);
 }
 
 bool applyKissProfile(const uint8_t* data, size_t size) {
   if (size != 34) {
-    Serial.println("KISS radio profile rejected: wrong size");
+    boardLog("KISS radio profile rejected: wrong size");
     return false;
   }
   const uint32_t frequencyRx = kiss::readU32(data);
@@ -452,13 +600,13 @@ bool applyKissProfile(const uint8_t* data, size_t size) {
   if (frequencyRx != frequencyTx || modulation != 0 ||
       (bandwidth != Bw125Hz && bandwidth != Bw250Hz && bandwidth != Bw500Hz) ||
       codingRate != CodingRate || syncWord != SyncWord || crc != 1) {
-    Serial.println("KISS radio profile rejected: unsupported modulation parameters");
+    boardLog("KISS radio profile rejected: unsupported modulation parameters");
     return false;
   }
   if (frequencyRx < 430000000 || frequencyRx > 440000000 ||
       power < 2 || power > 17 ||
       (spreadingFactor != 7 && spreadingFactor != 8)) {
-    Serial.println("KISS radio profile rejected: frequency/power/SF out of range");
+    boardLog("KISS radio profile rejected: frequency/power/SF out of range");
     return false;
   }
 
@@ -470,14 +618,14 @@ bool applyKissProfile(const uint8_t* data, size_t size) {
   // link from the phone is the user action that authorizes RF transmission.
   candidate.flags = FlagTxEnabled | bwFlagsOf(bandwidth);
   if (!validProfile(candidate)) {
-    Serial.println("KISS radio profile rejected: invalid profile");
+    boardLog("KISS radio profile rejected: invalid profile");
     return false;
   }
 
   if (radioState == RadioState::Transmit) {
     pendingProfile = candidate;
     hasPendingProfile = true;
-    Serial.println("KISS radio profile queued after TX");
+    boardLog("KISS radio profile queued after TX");
     return true;
   }
 
@@ -490,19 +638,19 @@ bool applyKissProfile(const uint8_t* data, size_t size) {
       candidate.powerDbm != profile.powerDbm ||
       candidate.spreadingFactor != profile.spreadingFactor;
   if (!sameRadio && !configureRadio(candidate)) {
-    Serial.println("KISS radio profile apply failed; previous profile restored");
+    boardLog("KISS radio profile apply failed; previous profile restored");
     configureRadio(profile);
     return false;
   }
   if (persist && !saveProfile(candidate)) {
-    Serial.println("KISS radio profile save failed; previous profile restored");
+    boardLog("KISS radio profile save failed; previous profile restored");
     if (!sameRadio) configureRadio(profile);
     return false;
   }
 
   profile = candidate;
-  Serial.println(sameRadio ? "KISS radio parameters match; TX enabled"
-                           : "KISS radio profile applied; TX enabled");
+  boardLog(sameRadio ? "KISS radio parameters match; TX enabled"
+                     : "KISS radio profile applied; TX enabled");
   status();
   return true;
 }
@@ -512,6 +660,8 @@ void handleKiss(const kiss::Frame& frame) {
     startTransmit(frame.data, frame.size);
   } else if (CFG_KISS_EXTENSIONS && frame.command == kiss::SetHardware) {
     applyKissProfile(frame.data, frame.size);
+  } else if (CFG_KISS_EXTENSIONS && frame.command == kiss::Log) {
+    status();
   }
 }
 
@@ -527,7 +677,7 @@ void serviceBle() {
     kissParser.reset();
     nextByte = chunk.size;
     if (observedSession != session) {
-      Serial.println(handleOf(session) == NoConnection ? "BLE disconnected" : "BLE connected");
+      boardLog(handleOf(session) == NoConnection ? "BLE disconnected" : "BLE connected");
     }
     observedSession = session;
     observedStream = stream;
@@ -568,22 +718,55 @@ void clearInput() {
 }
 
 void status() {
-  Serial.printf("BLE %s advertising=%s connected=%s\n", bleName,
-                bleStarted && handleOf(bleSession.load()) == NoConnection ? "yes" : "no",
-                handleOf(bleSession.load()) == NoConnection ? "no" : "yes");
-  Serial.printf("PROFILE %lu Hz %d dBm SF%u BW%lu CR4/5 sync=0x12 CRC=on TX=%s radio=%s\n",
-                static_cast<unsigned long>(profile.frequencyHz), profile.powerDbm,
-                profile.spreadingFactor, static_cast<unsigned long>(bandwidthHzOf(profile) / 1000),
-                isTxEnabled(profile) ? "enabled" : "disabled",
-                radioState == RadioState::Receive ? "RX" :
-                    radioState == RadioState::Transmit ? "TX" : "offline");
-  Serial.printf("COUNTERS tx=%lu tx_error=%lu tx_skipped=%lu rx=%lu rx_error=%lu "
-                "ble_drop=%lu ble_old=%lu ble_overflow=%lu\n",
-                static_cast<unsigned long>(stats.tx), static_cast<unsigned long>(stats.txErrors),
-                static_cast<unsigned long>(stats.txDisabled), static_cast<unsigned long>(stats.rx),
-                static_cast<unsigned long>(stats.rxErrors), static_cast<unsigned long>(stats.bleDrops),
-                static_cast<unsigned long>(stats.oldChunks),
-                static_cast<unsigned long>(missingChunks.load()));
+  boardLogf("BLE %s FW=%s advertising=%s connected=%s", bleName, FirmwareVersion,
+            bleStarted && handleOf(bleSession.load()) == NoConnection ? "yes" : "no",
+            handleOf(bleSession.load()) == NoConnection ? "no" : "yes");
+  boardLogf("PROFILE %lu Hz %d dBm SF%u BW%lu CR4/5 sync=0x12 CRC=on TX=%s radio=%s",
+            static_cast<unsigned long>(profile.frequencyHz), profile.powerDbm,
+            profile.spreadingFactor, static_cast<unsigned long>(bandwidthHzOf(profile) / 1000),
+            isTxEnabled(profile) ? "enabled" : "disabled",
+            radioState == RadioState::Receive ? "RX" :
+                radioState == RadioState::Transmit ? "TX" : "offline");
+  boardLogf("COUNTERS tx=%lu tx_error=%lu tx_skipped=%lu rx=%lu rx_error=%lu "
+            "ble_drop=%lu ble_old=%lu ble_overflow=%lu",
+            static_cast<unsigned long>(stats.tx), static_cast<unsigned long>(stats.txErrors),
+            static_cast<unsigned long>(stats.txDisabled), static_cast<unsigned long>(stats.rx),
+            static_cast<unsigned long>(stats.rxErrors), static_cast<unsigned long>(stats.bleDrops),
+            static_cast<unsigned long>(stats.oldChunks),
+            static_cast<unsigned long>(missingChunks.load()));
+}
+
+void serviceBleLogs() {
+  if (!CFG_KISS_EXTENSIONS || !bleStarted) {
+    return;
+  }
+  const uint32_t session = notifySession.load();
+  if (handleOf(session) == NoConnection) {
+    bleLogStreamSession = NoConnection;
+    return;
+  }
+  if (bleLogStreamSession != session) {
+    bleLogStreamSession = session;
+    sentLogSeq = nextLogSeq > LogHistoryLines + 1 ? nextLogSeq - LogHistoryLines - 1 : 0;
+    lastLogFlushAt = 0;
+  }
+  if (radioState == RadioState::Transmit || sentLogSeq + 1 >= nextLogSeq) {
+    return;
+  }
+  const uint32_t now = millis();
+  if (lastLogFlushAt != 0 && now - lastLogFlushAt < 25) {
+    return;
+  }
+  const uint32_t oldestSeq = nextLogSeq > LogHistoryLines + 1 ? nextLogSeq - LogHistoryLines : 1;
+  const uint32_t targetSeq = sentLogSeq + 1 < oldestSeq ? oldestSeq : sentLogSeq + 1;
+  const LogEntry& entry = logHistory[(targetSeq - 1) % LogHistoryLines];
+  if (entry.seq == targetSeq && entry.len > 0 &&
+      notifyFrame(session, kiss::Log, reinterpret_cast<const uint8_t*>(entry.text), entry.len)) {
+    sentLogSeq = targetSeq;
+    lastLogFlushAt = now;
+  } else if (entry.seq != targetSeq) {
+    sentLogSeq = targetSeq;
+  }
 }
 
 bool readNumber(char* token, long& number) {
@@ -612,6 +795,10 @@ void runCommand(char* line) {
     status();
     return;
   }
+  if (otaActive) {
+    boardLog("OTA busy; wait before changing the radio profile");
+    return;
+  }
   Profile candidate = profile;
   if (strcmp(command, "TX") == 0) {
     const char* action = strtok_r(nullptr, " \t", &context);
@@ -637,7 +824,7 @@ void runCommand(char* line) {
         status();
       }
     } else {
-      Serial.println("TX ENABLE requires radio in RX; see STATUS");
+      boardLog("TX ENABLE requires radio in RX; see STATUS");
     }
     return;
   }
@@ -651,22 +838,22 @@ void runCommand(char* line) {
   if (!readNumber(strtok_r(nullptr, " \t", &context), frequency) ||
       !readNumber(strtok_r(nullptr, " \t", &context), power) ||
       !readNumber(strtok_r(nullptr, " \t", &context), spreadingFactor)) {
-    Serial.println("PROFILE expects 430000000..440000000 Hz, 2..17 dBm, SF 7|8 and optional BW 125|250|500");
+    boardLog("PROFILE expects 430000000..440000000 Hz, 2..17 dBm, SF 7|8 and optional BW 125|250|500");
     return;
   }
   char* bwToken = strtok_r(nullptr, " \t", &context);
   if (bwToken && !readNumber(bwToken, bwKhz)) {
-    Serial.println("PROFILE expects BW 125, 250 or 500");
+    boardLog("PROFILE expects BW 125, 250 or 500");
     return;
   }
   if (strtok_r(nullptr, " \t", &context) || frequency < 430000000 || frequency > 440000000 ||
       power < 2 || power > 17 || (spreadingFactor != 7 && spreadingFactor != 8) ||
       (bwKhz != 125 && bwKhz != 250 && bwKhz != 500)) {
-    Serial.println("PROFILE expects 430000000..440000000 Hz, 2..17 dBm, SF 7|8 and BW 125|250|500");
+    boardLog("PROFILE expects 430000000..440000000 Hz, 2..17 dBm, SF 7|8 and BW 125|250|500");
     return;
   }
   if (radioState == RadioState::Transmit) {
-    Serial.println("RADIO BUSY; release PTT before changing profile");
+    boardLog("RADIO BUSY; release PTT before changing profile");
     return;
   }
   candidate.frequencyHz = frequency;
@@ -719,6 +906,10 @@ void setLed(bool on) {
 }
 
 void serviceLed() {
+  if (otaActive) {
+    setLed((millis() % 160U) < 80U);
+    return;
+  }
   if (radioState == RadioState::Transmit) {
     setLed(true);
     return;
@@ -733,8 +924,174 @@ void serviceLed() {
   }
 }
 
+void abortOta() {
+  if (!otaActive) {
+    return;
+  }
+  Update.abort();
+  mbedtls_sha256_free(&otaSha);
+  otaActive = false;
+  otaSession = NoConnection;
+  otaExpectedSize = 0;
+  otaWritten = 0;
+  otaLastAcked = 0;
+  clearInput();
+  if (otaInput) {
+    xQueueReset(otaInput);
+  }
+}
+
+void failOta(uint8_t errorCode) {
+  boardLogf("OTA error %u at %lu/%lu", errorCode,
+            static_cast<unsigned long>(otaWritten),
+            static_cast<unsigned long>(otaExpectedSize));
+  abortOta();
+  sendOtaEvent(0x8f, errorCode);
+  configureRadio(profile);
+}
+
+void serviceOta() {
+  if (!bleStarted || !otaInput) {
+    return;
+  }
+  const uint32_t session = bleSession.load();
+  if (otaActive && (session != otaSession || otaNotifySession.load() != session)) {
+    boardLog("OTA aborted: BLE disconnected");
+    abortOta();
+    configureRadio(profile);
+    return;
+  }
+  if (otaActive && millis() - otaLastWriteAt >= OtaIdleTimeoutMs) {
+    failOta(8);
+    return;
+  }
+  if (otaQueueOverflow.exchange(false)) {
+    if (otaActive) {
+      failOta(4);
+    }
+    return;
+  }
+  OtaPacket pkt{};
+  while (xQueueReceive(otaInput, &pkt, 0) == pdPASS) {
+    if (pkt.session != bleSession.load() || pkt.session != otaNotifySession.load() || pkt.size == 0) {
+      continue;
+    }
+    lastActivityAt = millis();
+    lastTrafficAt = lastActivityAt;
+    const uint8_t cmd = pkt.data[0];
+    if (cmd == 0x01) {
+      if (pkt.size != 37 || otaActive || radioState == RadioState::Transmit) {
+        sendOtaEvent(0x8f, 1);
+        continue;
+      }
+      const uint32_t totalSize = kiss::readU32(pkt.data + 1);
+      if (totalSize < 36 || totalSize > 1310720U) {
+        sendOtaEvent(0x8f, 2);
+        continue;
+      }
+      clearInput();
+      hasPendingProfile = false;
+      radio.standby();
+      radioState = RadioState::Offline;
+      if (!Update.begin(totalSize, U_FLASH)) {
+        boardLogf("OTA begin failed (%lu B)", static_cast<unsigned long>(totalSize));
+        sendOtaEvent(0x8f, 2);
+        configureRadio(profile);
+        continue;
+      }
+      mbedtls_sha256_init(&otaSha);
+      otaActive = true;
+      otaSession = pkt.session;
+      otaLastWriteAt = millis();
+      otaExpectedSize = totalSize;
+      otaWritten = 0;
+      otaLastAcked = 0;
+      if (mbedtls_sha256_starts_ret(&otaSha, 0) != 0) {
+        failOta(6);
+        break;
+      }
+      memcpy(otaExpectedHash, pkt.data + 5, 32);
+      boardLogf("OTA begin size=%lu B", static_cast<unsigned long>(totalSize));
+      if (!sendOtaEvent(0x81, 0)) {
+        failOta(4);
+        break;
+      }
+    } else if (cmd == 0x02) {
+      if (!otaActive || pkt.session != otaSession || pkt.size <= 5) {
+        continue;
+      }
+      const uint32_t offset = kiss::readU32(pkt.data + 1);
+      if (offset != otaWritten) {
+        failOta(3);
+        break;
+      }
+      const size_t chunkLen = pkt.size - 5;
+      if (otaWritten + chunkLen > otaExpectedSize) {
+        failOta(2);
+        break;
+      }
+      if (Update.write(pkt.data + 5, chunkLen) != chunkLen) {
+        failOta(5);
+        break;
+      }
+      if (mbedtls_sha256_update_ret(&otaSha, pkt.data + 5, chunkLen) != 0) {
+        failOta(6);
+        break;
+      }
+      otaLastWriteAt = millis();
+      otaWritten += chunkLen;
+      if (otaWritten - otaLastAcked >= 4096U || otaWritten == otaExpectedSize) {
+        otaLastAcked = otaWritten;
+        if (!sendOtaEvent(0x82, otaWritten)) {
+          failOta(4);
+          break;
+        }
+      }
+    } else if (cmd == 0x03) {
+      if (!otaActive || pkt.session != otaSession) {
+        sendOtaEvent(0x8f, 1);
+        continue;
+      }
+      if (pkt.size != 37) {
+        failOta(1);
+        break;
+      }
+      const uint32_t totalSize = kiss::readU32(pkt.data + 1);
+      if (totalSize != otaExpectedSize || otaWritten != otaExpectedSize
+          || memcmp(pkt.data + 5, otaExpectedHash, 32) != 0) {
+        failOta(3);
+        break;
+      }
+      uint8_t actualHash[32];
+      if (mbedtls_sha256_finish_ret(&otaSha, actualHash) != 0 ||
+          memcmp(actualHash, otaExpectedHash, 32) != 0) {
+        failOta(6);
+        break;
+      }
+      if (!Update.end()) {
+        failOta(7);
+        break;
+      }
+      otaActive = false;
+      mbedtls_sha256_free(&otaSha);
+      sendOtaEvent(0x83, otaWritten);
+      boardLogf("OTA complete (%lu B); rebooting", static_cast<unsigned long>(otaWritten));
+      Serial.flush();
+      delay(250);
+      ESP.restart();
+    } else if (cmd == 0x04) {
+      if (otaActive) {
+        boardLog("OTA aborted by phone");
+        abortOta();
+        sendOtaEvent(0x8f, 0);
+        configureRadio(profile);
+      }
+    }
+  }
+}
+
 void serviceIdleSleep() {
-  if (handleOf(bleSession.load()) != NoConnection) {
+  if (otaActive || handleOf(bleSession.load()) != NoConnection) {
     lastActivityAt = millis();
     return;
   }
@@ -752,13 +1109,7 @@ void serviceIdleSleep() {
   radio.sleep();
   SPI.end();
   setLed(false);
-  pinMode(PinNss, OUTPUT);
-  digitalWrite(PinNss, HIGH);
-  pinMode(PinReset, OUTPUT);
-  digitalWrite(PinReset, HIGH);
   gpio_hold_en(static_cast<gpio_num_t>(PinLed));
-  gpio_hold_en(static_cast<gpio_num_t>(PinNss));
-  gpio_hold_en(static_cast<gpio_num_t>(PinReset));
   gpio_deep_sleep_hold_en();
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
   esp_deep_sleep_start();
@@ -767,11 +1118,21 @@ void serviceIdleSleep() {
 }  // namespace
 
 void setup() {
-  setCpuFrequencyMhz(80);
   gpio_hold_dis(static_cast<gpio_num_t>(PinLed));
   gpio_hold_dis(static_cast<gpio_num_t>(PinNss));
   gpio_hold_dis(static_cast<gpio_num_t>(PinReset));
   gpio_deep_sleep_hold_dis();
+  gpio_reset_pin(static_cast<gpio_num_t>(PinNss));
+  gpio_reset_pin(static_cast<gpio_num_t>(PinSck));
+  gpio_reset_pin(static_cast<gpio_num_t>(PinMosi));
+  gpio_reset_pin(static_cast<gpio_num_t>(PinMiso));
+  gpio_reset_pin(static_cast<gpio_num_t>(PinDio0));
+  gpio_reset_pin(static_cast<gpio_num_t>(PinReset));
+  pinMode(PinReset, OUTPUT);
+  digitalWrite(PinReset, LOW);
+  delay(10);
+  digitalWrite(PinReset, HIGH);
+  delay(20);
   pinMode(PinLed, OUTPUT);
   digitalWrite(PinLed, HIGH);
   Serial.begin(115200);
@@ -781,7 +1142,7 @@ void setup() {
   configureRadio(profile);
   bleStarted = startBle();
   if (!bleStarted) {
-    Serial.println("BLE START ERROR");
+    boardLog("BLE START ERROR");
   }
   lastActivityAt = millis();
   lastTrafficAt = lastActivityAt;
@@ -789,12 +1150,17 @@ void setup() {
 }
 
 void loop() {
+  serviceOta();
   serviceRadio();
   serviceUsb();
-  serviceBle();
+  if (!otaActive) {
+    serviceBle();
+    serviceBleLogs();
+  }
   serviceIdleSleep();
   serviceLed();
-  const bool busy = radioState == RadioState::Transmit ||
+  const bool busy = otaActive || radioState == RadioState::Transmit ||
+      (otaInput && uxQueueMessagesWaiting(otaInput) > 0) ||
       (bleInput && uxQueueMessagesWaiting(bleInput) > 0) ||
       (millis() - lastTrafficAt < ActiveLoopHoldMs);
   delay(busy ? 1 : 6);

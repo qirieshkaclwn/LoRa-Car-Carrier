@@ -25,8 +25,8 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 SERVICE = "00000001-ba2a-46c9-ae49-01b0961f68bb"
 WRITE = "00000002-ba2a-46c9-ae49-01b0961f68bb"
 NOTIFY = "00000003-ba2a-46c9-ae49-01b0961f68bb"
-CONTEXT = b"LoRa Car call v7"
-PROTO_VERSION = 7
+CONTEXT = b"LoRa Car call v8"
+PROTO_VERSION = 8
 CLEAR_PREFIX = 6
 TAG_SIZE = 4
 TAIL_HEADER = struct.Struct(">Bi")
@@ -40,6 +40,13 @@ PTT_MODE_FLAG = 4
 BW_250_FLAG = 16
 BW_500_FLAG = 32
 MAX_VOICE = 240
+PTT_CODECS = {
+    PTT_VOICE: (PTT_END, 0.36),
+    PTT_VOICE_1300: (PTT_END_1300, 0.56),
+    PTT_OPUS: (PTT_OPUS_END, 0.24),
+    PTT_OPUS_HQ: (PTT_OPUS_HQ_END, 0.12),
+}
+PTT_ENDS = {end: voice for voice, (end, _) in PTT_CODECS.items()}
 
 
 def session_tag24(token):
@@ -106,16 +113,18 @@ class EchoCall:
         self.enc_key = hmac.new(key, CONTEXT + b"enc", hashlib.sha256).digest()
         self.mac_key = hmac.new(key, CONTEXT + b"mac", hashlib.sha256).digest()
         self.seen = OrderedDict()
-        self.session = None
-        self.session24 = 0
+        self.session = (int.from_bytes(os.urandom(8), "big") or 1) if ptt else None
+        self.session24 = session_tag24(self.session) if ptt else 0
         self.tx_counter = 0
         self.challenge = None
-        self.accepted = False
+        self.accepted = bool(ptt)
         self.last_sequence = 0
+        self.last_rx_s24 = None
         self.previous_voice = b""
         self.previous_mode = None
         self.ptt_buffer = []
-        self.ptt_codec = "3200"
+        self.ptt_tx_sequence = 0
+        self.last_ptt_at = None
         self.accept_flags = PTT_MODE_FLAG if ptt else (1 if (test_voice or test_voice_low) else 3)
         self.received_voice = self.sent_voice = 0
         self.received_packets = self.received_invites = 0
@@ -174,17 +183,60 @@ class EchoCall:
         for index in range(0, len(frame), 20):
             await self.client.write_gatt_char(WRITE, frame[index:index + 20], response=True)
 
+    async def receive_ptt(self, pkt_s24, sequence, kind, body):
+        if pkt_s24 in (b"\x00\x00\x00", b"\xff\xff\xff", u24_bytes(self.session24)):
+            return
+        if kind == PTT_PING:
+            if (not body and (sequence >> 24) == PROTO_VERSION and sequence & PTT_MODE_FLAG
+                    and not sequence & (BW_250_FLAG | BW_500_FLAG)):
+                await self.send(PTT_PING, (PROTO_VERSION << 24) | self.accept_flags)
+            return
+
+        voice_kind = PTT_ENDS.get(kind, kind)
+        if voice_kind not in PTT_CODECS or sequence <= 0:
+            return
+        now = asyncio.get_running_loop().time()
+        if pkt_s24 != self.last_rx_s24 or now - self.last_ptt_at >= 4:
+            self.last_rx_s24 = pkt_s24
+            self.last_sequence = 0
+            self.ptt_buffer.clear()
+        if sequence <= self.last_sequence:
+            return
+        self.last_sequence = sequence
+        self.last_ptt_at = now
+        if body:
+            self.ptt_buffer.append((voice_kind, body))
+            self.received_bytes += len(body)
+            self.received_voice += 1
+        if kind not in PTT_ENDS:
+            return
+
+        # The phone numbers its own bursts independently of the echo packets.
+        for index, (voice_kind, chunk) in enumerate(self.ptt_buffer):
+            end_kind, slot_s = PTT_CODECS[voice_kind]
+            self.ptt_tx_sequence += 1
+            is_last = index == len(self.ptt_buffer) - 1
+            await self.send(end_kind if is_last else voice_kind, self.ptt_tx_sequence, chunk)
+            self.sent_voice += 1
+            self.sent_bytes += len(chunk)
+            if not is_last:
+                await asyncio.sleep(slot_s)
+        self.ptt_buffer.clear()
+
     async def receive(self, packet):
         self.received_packets += 1
         result = self.open(packet)
         if result is None:
             return False
         pkt_s24, sequence, kind, body = result
+        if self.ptt:
+            await self.receive_ptt(pkt_s24, sequence, kind, body)
+            return False
         if kind == INVITE:
             if len(body) != 9 or body[0] != PROTO_VERSION or pkt_s24 != b"\x00\x00\x00":
                 return False
             session = struct.unpack_from(">Q", body, 1)[0]
-            if (session == 0 or bool(sequence & PTT_MODE_FLAG) != self.ptt
+            if (session == 0 or sequence & PTT_MODE_FLAG
                     or (sequence & (BW_250_FLAG | BW_500_FLAG))):
                 return False
             self.received_invites += 1
@@ -253,47 +305,6 @@ class EchoCall:
             if reply:
                 self.sent_voice += 1
                 self.sent_bytes += len(reply)
-        elif kind == PTT_PING and self.ptt and self.accepted and not body:
-            return False
-        elif kind in (PTT_VOICE, PTT_END, PTT_VOICE_1300, PTT_END_1300,
-                      PTT_OPUS, PTT_OPUS_END, PTT_OPUS_HQ, PTT_OPUS_HQ_END) and self.ptt and self.accepted:
-            is_end = kind in (PTT_END, PTT_END_1300, PTT_OPUS_END, PTT_OPUS_HQ_END)
-            if sequence < self.last_sequence or (not is_end and sequence == self.last_sequence):
-                return False
-            if sequence > self.last_sequence:
-                self.last_sequence = sequence
-                if body:
-                    if kind in (PTT_OPUS_HQ, PTT_OPUS_HQ_END):
-                        self.ptt_codec = "opus_hq"
-                    elif kind in (PTT_OPUS, PTT_OPUS_END):
-                        self.ptt_codec = "opus"
-                    elif kind in (PTT_VOICE_1300, PTT_END_1300):
-                        self.ptt_codec = "1300"
-                    else:
-                        self.ptt_codec = "3200"
-                    self.ptt_buffer.append(body)
-                    self.received_bytes += len(body)
-                    self.received_voice += 1
-            if is_end and self.ptt_buffer:
-                if self.ptt_codec == "opus_hq":
-                    out_kind, end_kind, slot_s = PTT_OPUS_HQ, PTT_OPUS_HQ_END, 0.12
-                elif self.ptt_codec == "opus":
-                    out_kind, end_kind, slot_s = PTT_OPUS, PTT_OPUS_END, 0.24
-                elif self.ptt_codec == "1300":
-                    out_kind, end_kind, slot_s = PTT_VOICE_1300, PTT_END_1300, 0.56
-                else:
-                    out_kind, end_kind, slot_s = PTT_VOICE, PTT_END, 0.36
-                tx_seq = self.last_sequence
-                for index, chunk in enumerate(self.ptt_buffer):
-                    tx_seq += 1
-                    is_last = index == len(self.ptt_buffer) - 1
-                    await self.send(end_kind if is_last else out_kind, tx_seq, chunk)
-                    self.sent_voice += 1
-                    self.sent_bytes += len(chunk)
-                    await asyncio.sleep(slot_s)
-                self.last_sequence = tx_seq
-                self.ptt_buffer.clear()
-            return False
         elif kind == END and not body:
             return True
         return False
@@ -301,7 +312,7 @@ class EchoCall:
 
 async def main(args):
     test_voice = args.test_voice.read_bytes() if args.test_voice else b""
-    if args.test_voice and (not test_voice or len(test_voice) % 7 or len(test_voice) > MAX_VOICE):
+    if args.test_voice and (not test_voice or len(test_voice) % 7 or len(test_voice) > 18 * 7):
         raise SystemExit("Тестовый файл должен содержать от 1 до 18 кадров Codec2 1300 по 7 байт")
     test_voice_low = b""
     if args.test_voice_low:
@@ -374,7 +385,7 @@ if __name__ == "__main__":
     parser.add_argument("--test-voice", type=Path, help="передавать тестовые кадры Codec2 1300")
     parser.add_argument("--test-voice-low", type=Path, help="передавать тестовые кадры Codec2 450")
     parser.add_argument("--drop-replies", type=int, default=0, help="пропустить заданное число первых ответов для проверки понижения битрейта")
-    parser.add_argument("--ptt", action="store_true", help="работать в режиме рации PTT (v7)")
+    parser.add_argument("--ptt", action="store_true", help="работать в режиме рации PTT (v8)")
     parser.add_argument("--leave-after", type=float, help="выйти из канала через заданное число секунд")
     try:
         asyncio.run(main(parser.parse_args()))

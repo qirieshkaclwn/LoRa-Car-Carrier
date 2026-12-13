@@ -43,6 +43,12 @@ import com.radio.codec2talkie.tracker.TrackerFactory;
 import com.radio.codec2talkie.transport.TransportFactory;
 
 import java.io.IOException;
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 
 public class AppService extends Service {
@@ -65,11 +71,37 @@ public class AppService extends Service {
 
     private boolean _voiceNotificationsEnabled = false;
 
+    private static final int MAX_BOARD_LOGS = 250;
     private boolean voiceReady;
     private CallLink.State callState = CallLink.State.IDLE;
+    private int callRadioInfo;
+    private final ArrayDeque<String> boardLogs = new ArrayDeque<>();
+    private final SimpleDateFormat logClock = new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
+
+    public synchronized List<String> getBoardLogs() {
+        return new ArrayList<>(boardLogs);
+    }
+
+    public synchronized void clearBoardLogs() {
+        boardLogs.clear();
+    }
+
+    public void requestBoardStatus() {
+        if (_appWorker != null) _appWorker.requestBoardStatus();
+    }
+
+    private synchronized void appendBoardLog(String line) {
+        if (line == null || line.isEmpty()) return;
+        if (boardLogs.size() >= MAX_BOARD_LOGS) boardLogs.removeFirst();
+        boardLogs.addLast(logClock.format(new Date()) + "  " + line);
+    }
 
     public CallLink.State getCallState() {
         return callState;
+    }
+
+    public int getCallRadioInfo() {
+        return callRadioInfo;
     }
 
     public void toggleVoiceChannel() {
@@ -275,9 +307,14 @@ public class AppService extends Service {
 
                 switch (AppMessage.values()[msg.what]) {
                     case EV_CONNECTED:
+                        clearBoardLogs();
                         voiceReady = true;
                         break;
+                    case EV_BOARD_LOG:
+                        appendBoardLog((String) msg.obj);
+                        break;
                     case EV_CALL_STATE:
+                        callRadioInfo = msg.arg2;
                         updateCall(CallLink.State.values()[msg.arg1]);
                         break;
                     case EV_DISCONNECTED:

@@ -54,7 +54,7 @@
     <string name="loracar_settings_audio_destination">Аудиовыход</string>
     <string name="loracar_settings_note">Допустимый диапазон: 430–440 МГц. Плата применит настройки при следующем подключении.</string>
     <string name="loracar_ptt_mode">Режим рации (по очереди)</string>
-    <string name="loracar_ptt_mode_help">На 500 кГц (Opus 11 кбит/с) качество максимальное, на 250 кГц — Opus 5.5 кбит/с, при слабом сигнале авторежим спустится на 125 кГц (3200 / 1300).</string>
+    <string name="loracar_ptt_mode_help">На 500 кГц (Opus 11 кбит/с) качество максимальное, на 250 кГц — Opus 7.2 кбит/с, при слабом сигнале авторежим спустится на 125 кГц (3200 / 1300).</string>
     <string name="loracar_ptt_ready">Рация готова · удерживай кнопку</string>
     <string name="loracar_ptt_ready_mode">Рация готова · %1$s</string>
     <string name="loracar_ptt_talking">Передача речи · %1$d бит/с</string>
@@ -63,7 +63,7 @@
     <string name="loracar_ptt_receiving_mode">Собеседник говорит · %1$s</string>
     <string name="loracar_channel_active_bw">Собеседник в канале · %1$d бит/с · %2$d кГц</string>
     <string name="loracar_codec_opus_hq">Opus 11k · 500 кГц</string>
-    <string name="loracar_codec_opus">Opus 5.5k · %1$d кГц</string>
+    <string name="loracar_codec_opus">Opus 7.2k · %1$d кГц</string>
     <string name="loracar_codec_ptt">Codec2 %1$d · %2$d кГц</string>
     <string name="loracar_ptt_test_start">Передавать тестовую речь</string>
     <string name="loracar_ptt_test_stop">Остановить тестовую речь</string>
@@ -106,4 +106,23 @@
     <string name="loracar_packet_test_no_rx">Тест завершён · ничего не принято</string>
     <string name="loracar_packet_test_done">Автотест завершён</string>
     <string name="loracar_packet_test_counts">Отправлено %1$d · получено %2$d\nПропуски %3$d · дубликаты %4$d · вне порядка %5$d</string>
+    <string name="loracar_board_logs">Логи платы</string>
+    <string name="loracar_board_logs_title">Логи платы ESP32-C3</string>
+    <string name="loracar_board_logs_empty">Логов пока нет. Подключи плату по Bluetooth или нажми «Статус» (нужна прошивка 7.1.0+).</string>
+    <string name="loracar_board_logs_status">Статус</string>
+    <string name="loracar_board_logs_copy">Копировать</string>
+    <string name="loracar_board_logs_clear">Очистить</string>
+    <string name="loracar_board_logs_copied">Логи скопированы</string>
+    <string name="loracar_ota_button">Прошить плату (OTA)</string>
+    <string name="loracar_ota_confirm_title">Беспроводная прошивка платы</string>
+    <string name="loracar_ota_confirm_message">Обновить прошивку подключённой платы по Bluetooth? Оставь приложение открытым и дождись перезагрузки платы. Не отключай питание во время записи.</string>
+    <string name="loracar_ota_start">Прошить</string>
+    <string name="loracar_ota_title">Прошивка по Bluetooth…</string>
+    <string name="loracar_ota_progress">Записано %1$d из %2$d КБ (%3$d%%)</string>
+    <string name="loracar_ota_preparing">Подготовка образа прошивки…</string>
+    <string name="loracar_ota_finishing">Плата проверяет записанный образ…</string>
+    <string name="loracar_ota_mtu">Слишком маленький MTU Bluetooth для OTA. Переподключи плату или обнови её по USB.</string>
+    <string name="loracar_ota_unsupported">Плата не поддерживает OTA — сначала один раз прошейте её по USB до 7.2.0+</string>
+    <string name="loracar_ota_success">Плата прошита и перезагружается!</string>
+    <string name="loracar_ota_failed">Ошибка прошивки: %1$s</string>
 </resources>

@@ -54,12 +54,6 @@ jobs:
             fi
           fi
 
-      - name: Run Android tests and assemble APK
-        run: |
-          cd android
-          chmod +x gradlew
-          ./gradlew :codec2talkie:testDebugUnitTest :codec2talkie:assembleDebug
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -67,23 +61,17 @@ jobs:
 
       - name: Build ESP32-C3 firmware and run host tests
         run: |
-          python -m pip install --upgrade pip platformio
-          pio run -d firmware -e esp32c3_sx1278_ble
-          python -m py_compile tools/pc-call-test.py
-          cd firmware
-          c++ -std=c++11 -Wall -Wextra -Werror -Iinclude test/kiss_test.cpp -o /tmp/loracar-kiss-test
+          python -m pip install --upgrade pip platformio bleak cryptography
+          python -B tools/test_pc_call.py -v
+          c++ -std=c++11 -Wall -Wextra -Werror -Ifirmware/include firmware/test/kiss_test.cpp -o /tmp/loracar-kiss-test
           /tmp/loracar-kiss-test
-          mkdir -p dist
-          ESPTOOL=$(find ~/.platformio/packages/tool-esptoolpy -name esptool.py | head -n1)
-          BOOT_APP0=$(find ~/.platformio/packages/framework-arduinoespressif32 -name boot_app0.bin | head -n1)
-          python "$ESPTOOL" --chip esp32c3 merge_bin -o dist/loracar-esp32c3-sx1278-full.bin \
-            --flash_mode dio --flash_freq 80m --flash_size 4MB \
-            0x0 .pio/build/esp32c3_sx1278_ble/bootloader.bin \
-            0x8000 .pio/build/esp32c3_sx1278_ble/partitions.bin \
-            0xe000 "$BOOT_APP0" \
-            0x10000 .pio/build/esp32c3_sx1278_ble/firmware.bin
-          sha256sum dist/loracar-esp32c3-sx1278-full.bin > dist/SHA256SUMS
-          sha256sum -c dist/SHA256SUMS
+          bash firmware/build-release.sh
+
+      - name: Run Android tests and assemble APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew :codec2talkie:testDebugUnitTest :codec2talkie:assembleDebug
 
       - name: Prepare release assets
         id: meta
@@ -93,9 +81,13 @@ jobs:
           VERSION_CODE=$(sed -n 's/.*versionCode \([0-9]*\).*/\1/p' android/codec2talkie/build.gradle | head -n1)
           APK_NAME="LoRa-Car-${VERSION_NAME}.apk"
           cp android/codec2talkie/build/outputs/apk/debug/codec2talkie-debug.apk "release-assets/${APK_NAME}"
+          cp firmware/dist/firmware.bin release-assets/
+          unzip -p "release-assets/${APK_NAME}" assets/firmware.bin | cmp - release-assets/firmware.bin
+          unzip -p "release-assets/${APK_NAME}" assets/firmware.sha256 | cmp - android/codec2talkie/src/main/assets/firmware.sha256
           cp firmware/dist/loracar-esp32c3-sx1278-full.bin release-assets/
-          cp firmware/dist/SHA256SUMS release-assets/
+          (cd release-assets && sha256sum "${APK_NAME}" firmware.bin loracar-esp32c3-sx1278-full.bin > SHA256SUMS)
           APK_SHA256=$(sha256sum "release-assets/${APK_NAME}" | awk '{print $1}')
+          FW_SHA256=$(sha256sum release-assets/firmware.bin | awk '{print $1}')
           SHORT_SHA="${GITHUB_SHA::7}"
           cat > release-assets/version.json <<EOF
           {
@@ -105,7 +97,9 @@ jobs:
             "apkName": "${APK_NAME}",
             "apkUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION_NAME}/${APK_NAME}",
             "apkSha256": "${APK_SHA256}",
-            "firmwareUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION_NAME}/loracar-esp32c3-sx1278-full.bin"
+            "firmwareUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION_NAME}/firmware.bin",
+            "firmwareSha256": "${FW_SHA256}",
+            "fullFirmwareUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION_NAME}/loracar-esp32c3-sx1278-full.bin"
           }
           EOF
           echo "tag=v${VERSION_NAME}" >> "$GITHUB_OUTPUT"
@@ -123,7 +117,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          NOTES="Auto-built release ${{ steps.meta.outputs.version }} (versionCode ${{ steps.meta.outputs.code }}, commit ${GITHUB_SHA::7})."
+          NOTES="Auto-built release ${{ steps.meta.outputs.version }} (versionCode ${{ steps.meta.outputs.code }}, commit ${GITHUB_SHA::7}). Protocol v8 is incompatible with 6.x and earlier. Update all devices and the PC tool together. Use the full USB image once on boards older than 7.2.0."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
             gh release edit "$TAG" --latest --notes "$NOTES"

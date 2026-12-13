@@ -11,6 +11,9 @@ import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothProfile;
 import android.content.Context;
 import android.os.Handler;
+import android.os.SystemClock;
+
+import com.radio.codec2talkie.app.OtaProtocol;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -23,6 +26,12 @@ public class BleGattWrapper extends BluetoothGattCallback {
     private static final UUID RX = UUID.fromString("00000003-ba2a-46c9-ae49-01b0961f68bb");
     private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     private int attPayload = 20;
+    private int otaPayload = 20;
+
+    public interface OtaListener {
+        void onOtaPacket(byte[] packet);
+        void onOtaDisconnected();
+    }
 
     private final Context context;
     private Handler callback;
@@ -30,6 +39,9 @@ public class BleGattWrapper extends BluetoothGattCallback {
     private final ByteBuffer outgoing = ByteBuffer.allocate(2048);
     private BluetoothGatt gatt;
     private BluetoothGattCharacteristic tx;
+    private BluetoothGattCharacteristic otaTx;
+    private OtaListener otaListener;
+    private int otaWriteStatus;
     private boolean ready;
     private boolean sending;
 
@@ -43,18 +55,82 @@ public class BleGattWrapper extends BluetoothGattCallback {
         if (gatt == null) fail(BleConnectActivity.BT_GATT_CONNECT_FAILURE);
     }
 
-    public synchronized void close() {
-        ready = false;
-        sending = false;
-        incoming.clear();
-        outgoing.clear();
-        BluetoothGatt old = gatt;
-        gatt = null;
-        callback = null;
-        if (old != null) {
-            old.disconnect();
-            old.close();
+    public void close() {
+        OtaListener listener;
+        synchronized (this) {
+            ready = false;
+            sending = false;
+            incoming.clear();
+            outgoing.clear();
+            BluetoothGatt old = gatt;
+            gatt = null;
+            tx = null;
+            otaTx = null;
+            callback = null;
+            listener = otaListener;
+            otaListener = null;
+            notifyAll();
+            if (old != null) {
+                old.disconnect();
+                old.close();
+            }
         }
+        if (listener != null) listener.onOtaDisconnected();
+    }
+
+    public synchronized boolean isOtaSupported() {
+        return ready && otaTx != null;
+    }
+
+    public synchronized int getOtaMaxPayload() {
+        return otaPayload;
+    }
+
+    public synchronized boolean beginOta(OtaListener listener) {
+        if (!isOtaSupported() || otaListener != null) return false;
+        otaListener = listener;
+        return true;
+    }
+
+    public synchronized void endOta(OtaListener listener) {
+        if (otaListener == listener) otaListener = null;
+    }
+
+    public synchronized void writeOtaPacket(byte[] packet, boolean withResponse) throws IOException {
+        if (packet.length > otaPayload) throw new IOException("Пакет OTA превышает MTU Bluetooth");
+        waitForWrite();
+        if (otaTx == null || otaListener == null) throw new IOException("BLE OTA недоступно");
+        otaTx.setWriteType((withResponse
+                || (otaTx.getProperties() & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) == 0)
+                ? BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                : BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+        otaTx.setValue(packet);
+        otaWriteStatus = BluetoothGatt.GATT_FAILURE;
+        sending = gatt.writeCharacteristic(otaTx);
+        if (!sending) throw new IOException("Bluetooth отклонил пакет OTA");
+        waitForWrite();
+        if (otaWriteStatus != BluetoothGatt.GATT_SUCCESS) {
+            throw new IOException("Ошибка записи GATT №" + otaWriteStatus);
+        }
+    }
+
+    private void waitForWrite() throws IOException {
+        long deadline = SystemClock.elapsedRealtime() + 3000;
+        while (sending && ready) {
+            long left = deadline - SystemClock.elapsedRealtime();
+            if (left <= 0) {
+                // A late callback must not acknowledge a later write.
+                fail(BleConnectActivity.BT_GATT_CONNECT_FAILURE);
+                throw new IOException("Таймаут записи GATT");
+            }
+            try {
+                wait(left);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Запись прервана", interrupted);
+            }
+        }
+        if (!ready || gatt == null) throw new IOException("Плата отключилась");
     }
 
     public synchronized int read(byte[] data) throws IOException {
@@ -106,7 +182,7 @@ public class BleGattWrapper extends BluetoothGattCallback {
         if (gatt != link) return;
         if (status == BluetoothGatt.GATT_SUCCESS && state == BluetoothProfile.STATE_CONNECTED) {
             link.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
-            if (!link.requestMtu(185)) discover(link);
+            if (!link.requestMtu(512)) discover(link);
         } else if (state == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
             fail(BleConnectActivity.BT_GATT_CONNECT_FAILURE);
         }
@@ -115,7 +191,10 @@ public class BleGattWrapper extends BluetoothGattCallback {
     @Override
     public synchronized void onMtuChanged(BluetoothGatt link, int mtu, int status) {
         if (gatt != link || tx != null) return;
-        if (status == BluetoothGatt.GATT_SUCCESS) attPayload = Math.max(20, Math.min(182, mtu - 3));
+        if (status == BluetoothGatt.GATT_SUCCESS) {
+            attPayload = Math.max(20, Math.min(182, mtu - 3));
+            otaPayload = Math.max(20, Math.min(504, mtu - 3));
+        }
         discover(link);
     }
 
@@ -137,6 +216,7 @@ public class BleGattWrapper extends BluetoothGattCallback {
         }
         BluetoothGattCharacteristic rx = service.getCharacteristic(RX);
         tx = service.getCharacteristic(TX);
+        otaTx = service.getCharacteristic(OtaProtocol.OTA_CHARACTERISTIC_UUID);
         BluetoothGattDescriptor descriptor = rx == null ? null : rx.getDescriptor(CCCD);
         int writable = BluetoothGattCharacteristic.PROPERTY_WRITE
                 | BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE;
@@ -152,21 +232,45 @@ public class BleGattWrapper extends BluetoothGattCallback {
     @Override
     public synchronized void onDescriptorWrite(BluetoothGatt link, BluetoothGattDescriptor descriptor, int status) {
         if (gatt != link || !CCCD.equals(descriptor.getUuid())) return;
-        if (status == BluetoothGatt.GATT_SUCCESS) {
-            ready = true;
-            if (callback != null) {
-                callback.sendEmptyMessage(BleConnectActivity.BT_SERVICES_DISCOVERED);
-                callback = null;
+        UUID charUuid = descriptor.getCharacteristic().getUuid();
+        if (RX.equals(charUuid)) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                fail(BleConnectActivity.BT_SERVICES_DISCOVER_FAILURE);
+                return;
             }
-        } else {
-            fail(BleConnectActivity.BT_SERVICES_DISCOVER_FAILURE);
+            if (otaTx != null) {
+                BluetoothGattDescriptor otaDesc = otaTx.getDescriptor(CCCD);
+                if (otaDesc != null && link.setCharacteristicNotification(otaTx, true)) {
+                    otaDesc.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                    if (link.writeDescriptor(otaDesc)) return;
+                }
+                otaTx = null;
+            }
+        } else if (!OtaProtocol.OTA_CHARACTERISTIC_UUID.equals(charUuid)) {
+            return;
+        } else if (status != BluetoothGatt.GATT_SUCCESS) {
+            otaTx = null;
+        }
+        ready = true;
+        if (callback != null) {
+            callback.sendEmptyMessage(BleConnectActivity.BT_SERVICES_DISCOVERED);
+            callback = null;
         }
     }
 
     @Override
     public synchronized void onCharacteristicWrite(BluetoothGatt link, BluetoothGattCharacteristic characteristic, int status) {
-        if (gatt != link || !TX.equals(characteristic.getUuid())) return;
+        if (gatt != link) return;
+        if (OtaProtocol.OTA_CHARACTERISTIC_UUID.equals(characteristic.getUuid())) {
+            otaWriteStatus = status;
+            sending = false;
+            notifyAll();
+            if (!writeNext()) fail(BleConnectActivity.BT_GATT_CONNECT_FAILURE);
+            return;
+        }
+        if (!TX.equals(characteristic.getUuid())) return;
         sending = false;
+        notifyAll();
         if (status != BluetoothGatt.GATT_SUCCESS || !writeNext()) {
             fail(BleConnectActivity.BT_GATT_CONNECT_FAILURE);
         }
@@ -182,9 +286,19 @@ public class BleGattWrapper extends BluetoothGattCallback {
         receive(link, characteristic, value);
     }
 
-    private synchronized void receive(BluetoothGatt link, BluetoothGattCharacteristic characteristic, byte[] value) {
-        if (gatt != link || !RX.equals(characteristic.getUuid()) || value == null) return;
-        if (incoming.remaining() < value.length) incoming.clear();
-        if (incoming.remaining() >= value.length) incoming.put(value);
+    private void receive(BluetoothGatt link, BluetoothGattCharacteristic characteristic, byte[] value) {
+        if (value == null) return;
+        OtaListener listener = null;
+        synchronized (this) {
+            if (gatt != link) return;
+            if (OtaProtocol.OTA_CHARACTERISTIC_UUID.equals(characteristic.getUuid())) {
+                listener = otaListener;
+            } else if (RX.equals(characteristic.getUuid())) {
+                if (incoming.remaining() < value.length) incoming.clear();
+                if (incoming.remaining() >= value.length) incoming.put(value);
+                return;
+            }
+        }
+        if (listener != null) listener.onOtaPacket(value.clone());
     }
 }

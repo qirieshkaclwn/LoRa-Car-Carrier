@@ -15,14 +15,14 @@ import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 final class EncryptedCallPackets {
-    private static final byte[] CONTEXT = "LoRa Car call v7".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] CONTEXT = "LoRa Car call v8".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] ENC_LABEL = "enc".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] MAC_LABEL = "mac".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] IV_LABEL = "iv".getBytes(StandardCharsets.US_ASCII);
     static final int CLEAR_PREFIX = 6;
     static final int TAG_SIZE = 4;
     static final int MAX_PACKET = 255;
-    private static final int RECENT_NONCES = 2048;
+    private static final int RECENT_NONCES = 512;
 
     private final SecretKeySpec encKey;
     private final SecretKeySpec macKey;

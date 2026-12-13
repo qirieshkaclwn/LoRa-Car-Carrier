@@ -6,7 +6,7 @@ import java.nio.ByteBuffer;
 import java.security.SecureRandom;
 import java.util.Arrays;
 
-/** The peer with the lower session token schedules the radio turns. */
+/** PTT sends independent bursts. In duplex the lower session token schedules the turns. */
 public final class CallLink {
     public enum State {
         IDLE, WAITING, ACTIVE, ACTIVE_LOW, ACTIVE_MEDIUM, PTT_READY, PTT_TALKING, PTT_RECEIVING;
@@ -62,15 +62,15 @@ public final class CallLink {
     static final int BW_250 = 250000;
     static final int BW_500 = 500000;
     private static final byte OPEN_FLAG = (byte) 0x80;
-    private static final byte PROTO_VERSION = 7;
-    private static final byte TEST_VERSION = 0x27;
+    private static final byte PROTO_VERSION = 8;
+    private static final byte TEST_VERSION = 0x28;
     private static final int INVITE_SESSION_24 = 0;
     private static final int TEST_SESSION_24 = 0xffffff;
     private static final int TEST_RUN_MS = 30_000;
     private static final int TEST_PROBE = 12, TEST_REPLY = 13;
     private static final int TEST_INTERVAL_MS = 850;
     private static final int TEST_JITTER_MS = 450;
-    static final int HEADER = 11; // 3B session24 + 3B dirCtr24 + 1B type + 4B id
+    static final int HEADER = 11; // 3B node/session24 + 3B dirCtr24 + 1B type + 4B id
     private static final int INVITE = 1, ACCEPT = 2, END = 3, POLL = 4, REPLY = 5, CHALLENGE = 6, PROOF = 7;
     private static final int PTT_VOICE = 14, PTT_END = 15, PTT_PING = 16;
     private static final int PTT_VOICE_1300 = 17, PTT_END_1300 = 18;
@@ -83,22 +83,29 @@ public final class CallLink {
     private static final int BW_AUTO_FLAG = 8;
     private static final int BW_250_FLAG = 16;
     private static final int BW_500_FLAG = 32;
+    private static final int PTT_SCAN_FLAG = 64;
     private static final int ADVERTISED_DUPLEX_CODECS = ADAPTIVE_VOICE | MEDIUM_VOICE;
     static final int SLOT_MS = 700;
     static final int PTT_OPUS_HQ_SLOT_MS = 120;
     static final int PTT_OPUS_SLOT_MS = 240;
     static final int PTT_SLOT_MS = 360;
     static final int PTT_SLOT_SF8_MS = 560;
-    private static final int PTT_PING_INTERVAL_MS = 2500;
+    private static final int PTT_PING_INTERVAL_MS = 2800;
     private static final int PTT_RX_HOLD_MS = 1200;
+    static final int AUTO_IDLE_REVERT_MS = 15000;
+    static final int PTT_RX_RESET_GAP_MS = 4000;
     // A reply is one LoRa hop back plus one forward. Keep enough margin for
     // BLE scheduling and radio turnaround before treating a slot as lost.
     static final int TIMELY_REPLY_MS = 1150;
     private static final int BAD_TURN_LIMIT = 12;
     static final int UPGRADE_TURNS = 20;
     static final int ACTIVE_TIMEOUT_MS = 12000;
-    static final int BW_CONFIRM_MS = 3000;
+    static final int BW_CONFIRM_MS = 4000;
     static final int BW_COOLDOWN_MS = 15000;
+    static final int BW_RETRY_COOLDOWN_MS = 4000;
+    static final int BW_SCAN_SETTLE_MS = 120;
+    static final int BW_SCAN_LISTEN_MS = 320;
+    static final int BW_IDLE_RESCAN_MS = 6500;
     static final int BW_UPGRADE_250_RSSI = -108;
     static final int BW_UPGRADE_250_SNR = -100;
     static final int BW_UPGRADE_500_RSSI = -94;
@@ -132,6 +139,11 @@ public final class CallLink {
     private long bwRequestRetryAt;
     private long bwConfirmDeadline;
     private int bwConfirmRevertTo = BW_125;
+    private int bwConfirmPingsLeft;
+    private int bwScanStage;
+    private boolean bwScanProbeSent;
+    private long bwScanNextAt;
+    private long bwIdleScanAt;
     private int session24;
     private int endedSession24;
     private int txCounter;
@@ -151,6 +163,10 @@ public final class CallLink {
     private VoiceCodec pttLastRxCodec = VoiceCodec.HIGH;
     private boolean pttRequested;
     private int pttRxSeq;
+    private int pttLastRxNodeId;
+    private long pttLastRxAt;
+    private int lastPeerNodeId;
+    private long lastPeerHeardAt;
     private long pttRxHoldUntil;
     private long nextPttPingAt;
     private int pttEndRetries;
@@ -224,7 +240,7 @@ public final class CallLink {
         switch (phase) {
             case IDLE: return State.IDLE;
             case ACTIVE:
-                if (pttMode) {
+                if (pttMode && !testing) {
                     switch (pttPhase) {
                         case TALKING: return State.PTT_TALKING;
                         case RECEIVING: return State.PTT_RECEIVING;
@@ -243,11 +259,12 @@ public final class CallLink {
     void toggle(long now) {
         if (phase == Phase.IDLE) {
             packetTest = null;
-            safeApplyBandwidth(bwMode.startBandwidthHz);
-            codec = pttMode ? desiredPttTxCodec() : VoiceCodec.NORMAL;
-            pttTxCodec = codec;
-            pttLastRxCodec = codec;
-            seek(now, random.nextLong());
+            if (pttMode) {
+                enterPtt(now, random.nextLong());
+            } else {
+                codec = VoiceCodec.NORMAL;
+                seek(now, random.nextLong());
+            }
         } else {
             leave(now);
         }
@@ -264,6 +281,9 @@ public final class CallLink {
         } else if (pttPhase == PttPhase.TALKING) {
             ++sequence;
             sendVoice(pttEndType(pttTxCodec), sequence, pttTxCodec);
+            if (bwConfirmDeadline != 0) bwConfirmDeadline = now + BW_CONFIRM_MS;
+            if (lastPeerHeardAt != 0) lastPeerHeardAt = now;
+            bwIdleScanAt = now + BW_IDLE_RESCAN_MS;
             pttEndRetries = 1;
             pttEndRetryAt = now + 120;
             nextPttPingAt = now + PTT_PING_INTERVAL_MS;
@@ -315,31 +335,64 @@ public final class CallLink {
         return (int) ((Math.max(0, testStartedAt + TEST_RUN_MS - now) + 999) / 1000);
     }
 
-    private void seek(long now, long newSession) {
+    private void resetSession(long newSession) {
         session = newSession == 0 ? 1 : newSession;
         session24 = sessionTag24(session);
         txCounter = 0;
-        caller = true;
         sequence = lastReply = 0;
         pttPhase = PttPhase.IDLE;
         pttRequested = false;
         pttRxSeq = 0;
+        pttLastRxNodeId = 0;
+        pttLastRxAt = 0;
+        lastPeerNodeId = 0;
+        lastPeerHeardAt = 0;
         pttRxHoldUntil = 0;
-        nextPttPingAt = 0;
         pttEndRetries = 0;
         adaptive = false;
         supportsMedium = false;
         peerAutoBw = false;
+        hasSignalSample = false;
         bwPendingTarget = 0;
         bwPendingRetries = 0;
         bwConfirmDeadline = 0;
-        safeApplyBandwidth(bwMode.startBandwidthHz);
+        bwConfirmPingsLeft = 0;
+        bwScanStage = 0;
+        bwScanProbeSent = false;
+        bwIdleScanAt = 0;
+        bwCooldownUntil = 0;
+        nextPttPingAt = 0;
         badTurns = missedInARow = stableTurns = 0;
         metricsSince = 0;
         resetMetrics();
         challenge = null;
-        nextSend = now + random.nextInt(350);
         endRetries = 0;
+    }
+
+    private void enterPtt(long now, long newSession) {
+        resetSession(newSession);
+        caller = false;
+        if (bwMode == BwMode.AUTO) {
+            try {
+                startBwScan(now);
+            } catch (IOException ignored) {
+                bwScanStage = 0;
+                nextPttPingAt = now;
+                bwIdleScanAt = now + BW_IDLE_RESCAN_MS;
+            }
+        } else {
+            safeApplyBandwidth(bwMode.startBandwidthHz);
+            nextPttPingAt = now + random.nextInt(300);
+        }
+        pttTxCodec = pttLastRxCodec = desiredPttTxCodec();
+        setPhase(Phase.ACTIVE);
+    }
+
+    private void seek(long now, long newSession) {
+        resetSession(newSession);
+        caller = true;
+        safeApplyBandwidth(bwMode.startBandwidthHz);
+        nextSend = now + random.nextInt(350);
         setPhase(Phase.SEEKING);
     }
 
@@ -347,13 +400,16 @@ public final class CallLink {
         endedSession = session;
         endedSession24 = session24;
         endUntil = now + LINK_TIMEOUT_MS;
-        if ((caller || pttMode) && phase == Phase.ACTIVE) endRetries = 2;
+        endRetries = (!pttMode && caller && phase == Phase.ACTIVE) ? 2 : 0;
         pttPhase = PttPhase.IDLE;
         pttRequested = false;
         pttEndRetries = 0;
         bwPendingTarget = 0;
         bwPendingRetries = 0;
         bwConfirmDeadline = 0;
+        bwConfirmPingsLeft = 0;
+        bwScanStage = 0;
+        bwScanProbeSent = false;
         safeApplyBandwidth(bwMode.startBandwidthHz);
         challenge = null;
         setPhase(Phase.IDLE);
@@ -384,14 +440,15 @@ public final class CallLink {
             case VERIFYING:
             case ACCEPTING:
             case ACTIVE:
-                if (now >= deadline) {
-                    if (phase == Phase.ACTIVE && !pttMode && adaptive) codec = lowerCodec();
+                if (phase == Phase.ACTIVE && pttMode) {
+                    tickAutoBw(now);
+                    tickPtt(now);
+                } else if (now >= deadline) {
+                    if (phase == Phase.ACTIVE && adaptive) codec = lowerCodec();
                     seek(now, random.nextLong());
                 } else if (phase == Phase.ACTIVE) {
                     tickAutoBw(now);
-                    if (pttMode) {
-                        tickPtt(now);
-                    } else if (caller && bwPendingTarget == 0 && now >= nextSend
+                    if (caller && bwPendingTarget == 0 && now >= nextSend
                             && (lastReply == sequence || now - lastPollAt >= TIMELY_REPLY_MS)) {
                         if (sequence != 0) {
                             measuredTurns++;
@@ -428,28 +485,55 @@ public final class CallLink {
         }
         if (pttPhase == PttPhase.TALKING) {
             if (now >= nextSend) {
+                if ((protoVersion & OPEN_FLAG) != 0 && now >= nextPttPingAt) {
+                    sendPttPing(false);
+                    nextPttPingAt = now + PTT_PING_INTERVAL_MS;
+                }
                 ++sequence;
                 sendVoice(pttVoiceType(pttTxCodec), sequence, pttTxCodec);
                 nextSend = now + pttSlotMs();
-                deadline = now + ACTIVE_TIMEOUT_MS;
             }
         } else if (pttPhase == PttPhase.IDLE) {
             if (pttEndRetries > 0 && now >= pttEndRetryAt) {
                 send(pttEndType(pttTxCodec), sequence, EMPTY);
+                if (lastPeerHeardAt != 0) lastPeerHeardAt = now;
+                bwIdleScanAt = now + BW_IDLE_RESCAN_MS;
                 pttEndRetries--;
-            } else if (caller && bwPendingTarget == 0 && now >= nextPttPingAt) {
-                send(PTT_PING, ++sequence, EMPTY);
-                nextPttPingAt = now + PTT_PING_INTERVAL_MS;
+            } else if (bwPendingTarget == 0 && now >= nextPttPingAt) {
+                sendPttPing(false);
+                if (bwConfirmPingsLeft > 0) {
+                    bwConfirmPingsLeft--;
+                    nextPttPingAt = now + 950;
+                } else {
+                    nextPttPingAt = now + PTT_PING_INTERVAL_MS + random.nextInt(400);
+                }
             }
         }
     }
 
-    private void startPttTalk(long now) {
+    private void sendPttPing(boolean scan) throws IOException {
+        int flags = advertisedFlags() | (scan ? PTT_SCAN_FLAG : 0);
+        send(PTT_PING, ((protoVersion & 0xff) << 24) | flags, EMPTY);
+    }
+
+    private void startPttTalk(long now) throws IOException {
         pttEndRetries = 0;
         bwPendingTarget = 0;
+        if (bwScanStage != 0) {
+            bwScanStage = 0;
+            bwScanProbeSent = false;
+            safeApplyBandwidth(BW_125);
+        }
         pttTxCodec = desiredPttTxCodec();
-        int preRoll = (pttTxCodec == VoiceCodec.OPUS || pttTxCodec == VoiceCodec.OPUS_HQ) ? 120
-                : (pttTxCodec == VoiceCodec.HIGH ? 180 : 280);
+        // Cleartext voice has no authenticated version context. Announce it
+        // during microphone pre-roll, without waiting for a response.
+        if ((protoVersion & OPEN_FLAG) != 0) {
+            sendPttPing(false);
+            nextPttPingAt = now + PTT_PING_INTERVAL_MS;
+        }
+        int preRoll = pttTxCodec == VoiceCodec.OPUS_HQ ? 120
+                : (pttTxCodec == VoiceCodec.OPUS ? 240
+                : (pttTxCodec == VoiceCodec.HIGH ? 180 : 280));
         nextSend = now + preRoll;
         setPttPhase(PttPhase.TALKING);
     }
@@ -574,8 +658,20 @@ public final class CallLink {
 
         if (phase == Phase.IDLE) {
             // The responding peer can signal departure on the next scheduled turn.
-            if (!caller && (type == POLL || pttPacket) && pktSession24 == endedSession24 && now < endUntil) {
+            if (!pttMode && !caller && type == POLL && pktSession24 == endedSession24 && now < endUntil) {
                 sendWithSession(endedSession24, (++txCounter) & 0x7fffff, END, id, EMPTY);
+            }
+            return;
+        }
+        if (pttMode) {
+            if (pktSession24 == INVITE_SESSION_24 || pktSession24 == TEST_SESSION_24
+                    || pktSession24 == session24) {
+                return;
+            }
+            if (bwPacket) {
+                receiveBwControl(pktSession24, type, id, now);
+            } else if (pttPacket) {
+                receivePtt(pktSession24, type, id, bytes, size, packetCodec, now);
             }
             return;
         }
@@ -606,9 +702,8 @@ public final class CallLink {
         if (bwConfirmDeadline != 0 && bwPendingTarget == 0 && bandwidthHz > BW_125 && type != BW_REQ) {
             bwConfirmDeadline = 0;
         }
-        if (!bwPacket && pttMode != pttPacket && type >= POLL && type != CHALLENGE && type != PROOF) return;
-        if (!pttMode && !bwPacket && ((packetCodec == VoiceCodec.LOW && !adaptive)
-                || (packetCodec == VoiceCodec.MEDIUM && !supportsMedium))) return;
+        if (pttPacket || (packetCodec == VoiceCodec.LOW && !adaptive)
+                || (packetCodec == VoiceCodec.MEDIUM && !supportsMedium)) return;
 
         if (type == END) {
             seek(now, random.nextLong());
@@ -627,18 +722,15 @@ public final class CallLink {
         } else if (type == ACCEPT && phase == Phase.SEEKING) {
             if (packet.getLong(HEADER + 1) != session || !peerFlagsCompatible(id)) return;
             readCodecCapabilities(id);
-            if (!pttMode && (!adaptive || (codec == VoiceCodec.MEDIUM && !supportsMedium))) {
+            if (!adaptive || (codec == VoiceCodec.MEDIUM && !supportsMedium)) {
                 selectCodec(VoiceCodec.NORMAL);
             }
             deadline = now + ACTIVE_TIMEOUT_MS;
             nextSend = now;
-            nextPttPingAt = now + PTT_PING_INTERVAL_MS;
             setPhase(Phase.ACTIVE);
             tick(now);
         } else if (bwPacket && (phase == Phase.ACCEPTING || phase == Phase.ACTIVE)) {
-            receiveBwControl(type, id, now);
-        } else if (pttMode && (phase == Phase.ACCEPTING || phase == Phase.ACTIVE)) {
-            receivePtt(type, id, bytes, size, packetCodec, now);
+            receiveBwControl(pktSession24, type, id, now);
         } else if (type == POLL && !caller && (phase == Phase.ACCEPTING || phase == Phase.ACTIVE)
                 && id > sequence) {
             measuredTurns += id - sequence;
@@ -667,54 +759,84 @@ public final class CallLink {
         }
     }
 
-    private void receivePtt(int type, int id, byte[] bytes, int size,
+    private void notePttPeer(int pktSession24, long now) {
+        if (pktSession24 != lastPeerNodeId) peerAutoBw = false;
+        lastPeerNodeId = pktSession24;
+        lastPeerHeardAt = now;
+        bwIdleScanAt = now + BW_IDLE_RESCAN_MS;
+    }
+
+    private void receivePtt(int pktSession24, int type, int id, byte[] bytes, int size,
                             VoiceCodec packetCodec, long now) throws IOException {
-        deadline = now + ACTIVE_TIMEOUT_MS;
-        if (type == PTT_PING) {
-            if (phase == Phase.ACCEPTING) setPhase(Phase.ACTIVE);
+        boolean ping = type == PTT_PING;
+        if (ping) {
+            if ((id >>> 24) != (protoVersion & 0xff) || !peerFlagsCompatible(id)) return;
+            if ((id & PTT_SCAN_FLAG) != 0) {
+                // Two peers scanning at once should both finish on the base band.
+                if (bwScanStage != 0) return;
+                if (pttPhase != PttPhase.RECEIVING && bwPendingTarget == 0) {
+                    nextPttPingAt = Math.min(nextPttPingAt, now + 25);
+                }
+                // Answer the probe on this band before negotiating a change.
+                bwCooldownUntil = Math.max(bwCooldownUntil, now + BW_SCAN_LISTEN_MS);
+                hasSignalSample = false;
+            }
+        } else {
+            if ((protoVersion & OPEN_FLAG) != 0 && (pktSession24 != lastPeerNodeId
+                    || now - lastPeerHeardAt >= AUTO_IDLE_REVERT_MS)) return;
+            if (id <= 0) return;
+            if (pktSession24 != pttLastRxNodeId || now - pttLastRxAt >= PTT_RX_RESET_GAP_MS) {
+                pttRxSeq = 0;
+            }
+            if (id <= pttRxSeq) return;
+        }
+
+        if (bwScanStage != 0) {
+            bwScanStage = 0;
+            bwScanProbeSent = false;
+            bwCooldownUntil = now + 3000;
+            nextPttPingAt = now + (ping ? 80 : 400);
+        }
+        notePttPeer(pktSession24, now);
+        if (bwPendingTarget == 0 && bandwidthHz > BW_125) bwConfirmDeadline = 0;
+        if (ping) {
+            readCodecCapabilities(id);
             return;
         }
-        if (type == PTT_VOICE || type == PTT_VOICE_1300 || type == PTT_OPUS || type == PTT_OPUS_HQ) {
-            if (bwPendingTarget > bandwidthHz) bwPendingTarget = 0;
-            if (id <= pttRxSeq) return;
-            if (pttRxSeq != 0) {
-                measuredTurns += id - pttRxSeq;
-                missedTurns += id - pttRxSeq - 1;
-            }
-            pttRxSeq = id;
+
+        if (bwPendingTarget > bandwidthHz) bwPendingTarget = 0;
+        boolean end = type == PTT_END || type == PTT_END_1300
+                || type == PTT_OPUS_END || type == PTT_OPUS_HQ_END;
+        if (!end && pttRxSeq != 0) {
+            measuredTurns += id - pttRxSeq;
+            missedTurns += id - pttRxSeq - 1;
+        }
+        pttRxSeq = id;
+        pttLastRxNodeId = pktSession24;
+        pttLastRxAt = now;
+        if (end) {
+            if (size > 0) play(bytes, packetCodec);
+            setPttPhase(PttPhase.IDLE);
+            if (pttRequested) startPttTalk(now);
+        } else {
             pttRxHoldUntil = now + PTT_RX_HOLD_MS;
             pttLastRxCodec = packetCodec;
-            State previous = state();
-            phase = Phase.ACTIVE;
-            pttPhase = PttPhase.RECEIVING;
-            notifyState(previous);
+            setPttPhase(PttPhase.RECEIVING);
             play(bytes, packetCodec);
-        } else if (type == PTT_END || type == PTT_END_1300 || type == PTT_OPUS_END || type == PTT_OPUS_HQ_END) {
-            if (id < pttRxSeq) return;
-            if (id > pttRxSeq && size > 0) {
-                pttRxSeq = id;
-                play(bytes, packetCodec);
-            } else {
-                pttRxSeq = id;
-            }
-            State previous = state();
-            phase = Phase.ACTIVE;
-            pttPhase = PttPhase.IDLE;
-            notifyState(previous);
-            if (pttRequested) {
-                startPttTalk(now);
-                tick(now);
-            }
         }
     }
 
     private void tickAutoBw(long now) throws IOException {
-        if (bwMode != BwMode.AUTO || !peerAutoBw) return;
+        if (bwMode != BwMode.AUTO) return;
+        // A half-duplex peer cannot answer our confirmation during a voice burst.
+        if (pttMode && pttPhase == PttPhase.TALKING) return;
         if (bwConfirmDeadline != 0 && now >= bwConfirmDeadline) {
             bwConfirmDeadline = 0;
             bwPendingTarget = 0;
-            bwCooldownUntil = now + BW_COOLDOWN_MS;
+            bwCooldownUntil = now + (bwConfirmRevertTo < bandwidthHz ? BW_RETRY_COOLDOWN_MS : BW_COOLDOWN_MS);
             hasSignalSample = false;
+            // Stay on the fallback band long enough for the other peer to rescan.
+            if (pttMode) bwIdleScanAt = now + BW_IDLE_RESCAN_MS;
             applyBandwidth(bwConfirmRevertTo);
             return;
         }
@@ -726,16 +848,56 @@ public final class CallLink {
                     bwRequestRetryAt = now + (bwPendingTarget > bandwidthHz ? 500 : 400);
                 } else if (bwPendingTarget > bandwidthHz) {
                     bwPendingTarget = 0;
-                    bwCooldownUntil = now + BW_COOLDOWN_MS;
+                    bwCooldownUntil = now + BW_RETRY_COOLDOWN_MS;
+                }
+            }
+            return;
+        }
+        if (pttMode && bwScanStage > 0) {
+            if (pttPhase != PttPhase.IDLE || pttRequested) {
+                finishBwScanTo125(now);
+                return;
+            }
+            if (now >= bwScanNextAt) {
+                if (!bwScanProbeSent) {
+                    sendPttPing(true);
+                    bwScanProbeSent = true;
+                    bwScanNextAt = now + BW_SCAN_LISTEN_MS;
+                } else if (bwScanStage == 2) {
+                    bwScanStage = 1;
+                    bwScanProbeSent = false;
+                    bwScanNextAt = now + BW_SCAN_SETTLE_MS;
+                    applyBandwidth(BW_250);
+                } else {
+                    finishBwScanTo125(now);
                 }
             }
             return;
         }
         if (pttMode && (pttPhase != PttPhase.IDLE || pttRequested || pttEndRetries > 0)) return;
-        if (bandwidthHz == BW_125 && caller && now >= bwCooldownUntil
+        if (pttMode && bwConfirmDeadline == 0 && lastPeerNodeId != 0
+                && now - lastPeerHeardAt >= AUTO_IDLE_REVERT_MS) {
+            lastPeerHeardAt = 0;
+            lastPeerNodeId = 0;
+            peerAutoBw = false;
+            hasSignalSample = false;
+            bwCooldownUntil = now + BW_COOLDOWN_MS;
+            bwIdleScanAt = now + BW_IDLE_RESCAN_MS + random.nextInt(1500);
+            applyBandwidth(BW_125);
+            return;
+        }
+        if (pttMode && bwConfirmDeadline == 0 && bwIdleScanAt != 0 && now >= bwIdleScanAt) {
+            startBwScan(now);
+            return;
+        }
+        if (!peerAutoBw) return;
+        boolean upgradeInitiator = pttMode
+                ? (lastPeerNodeId != 0 && session24 < lastPeerNodeId)
+                : caller;
+        if (bandwidthHz == BW_125 && upgradeInitiator && now >= bwCooldownUntil
                 && hasSignalSample && lastRssi >= BW_UPGRADE_250_RSSI && lastSnr >= BW_UPGRADE_250_SNR) {
             startBwRequest(BW_250, true, now);
-        } else if (bandwidthHz == BW_250 && caller && now >= bwCooldownUntil
+        } else if (bandwidthHz == BW_250 && upgradeInitiator && now >= bwCooldownUntil
                 && hasSignalSample && lastRssi >= BW_UPGRADE_500_RSSI && lastSnr >= BW_UPGRADE_500_SNR) {
             startBwRequest(BW_500, true, now);
         } else if (bandwidthHz == BW_500) {
@@ -753,6 +915,24 @@ public final class CallLink {
         }
     }
 
+    private void startBwScan(long now) throws IOException {
+        bwScanStage = 2;
+        bwScanProbeSent = false;
+        bwScanNextAt = now + BW_SCAN_SETTLE_MS;
+        nextPttPingAt = Long.MAX_VALUE;
+        applyBandwidth(BW_500);
+    }
+
+    private void finishBwScanTo125(long now) throws IOException {
+        bwScanStage = 0;
+        bwScanProbeSent = false;
+        peerAutoBw = false;
+        hasSignalSample = false;
+        nextPttPingAt = now + 100;
+        bwIdleScanAt = now + BW_IDLE_RESCAN_MS + random.nextInt(1500);
+        applyBandwidth(BW_125);
+    }
+
     private void startBwRequest(int targetBw, boolean upgrade, long now) throws IOException {
         bwPendingTarget = targetBw;
         bwPendingRetries = 2;
@@ -764,11 +944,16 @@ public final class CallLink {
         bwRequestRetryAt = now + (upgrade ? 500 : 400);
     }
 
-    private void receiveBwControl(int type, int targetBw, long now) throws IOException {
-        if (bwMode != BwMode.AUTO || !peerAutoBw) return;
+    private void receiveBwControl(int pktSession24, int type, int targetBw, long now) throws IOException {
+        if (bwMode != BwMode.AUTO || !peerAutoBw || bwScanStage != 0) return;
         if (targetBw != BW_125 && targetBw != BW_250 && targetBw != BW_500) return;
+        if (type == BW_ACK && targetBw != bwPendingTarget) return;
+        if (pttMode) {
+            if (pktSession24 != lastPeerNodeId || pttPhase == PttPhase.TALKING) return;
+            notePttPeer(pktSession24, now);
+        }
         if (phase == Phase.ACCEPTING) setPhase(Phase.ACTIVE);
-        deadline = now + ACTIVE_TIMEOUT_MS;
+        if (!pttMode) deadline = now + ACTIVE_TIMEOUT_MS;
         if (type == BW_REQ) {
             if (targetBw > bandwidthHz && pttMode && (pttPhase != PttPhase.IDLE || pttRequested)) return;
             send(BW_ACK, targetBw, EMPTY);
@@ -793,10 +978,10 @@ public final class CallLink {
             hasSignalSample = false;
             if (upgrade) {
                 bwCooldownUntil = now + 2000;
-                if (pttMode && caller) {
-                    send(PTT_PING, ++sequence, EMPTY);
-                    nextPttPingAt = now + PTT_PING_INTERVAL_MS;
-                } else if (!pttMode && caller) {
+                if (pttMode) {
+                    bwConfirmPingsLeft = 1;
+                    nextPttPingAt = now + 250;
+                } else if (caller) {
                     nextSend = Math.min(nextSend, now + 150);
                 }
             } else {
