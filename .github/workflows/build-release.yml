@@ -43,9 +43,15 @@ jobs:
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > /tmp/loracar.keystore
             echo "LORACAR_KEYSTORE_PATH=/tmp/loracar.keystore" >> "$GITHUB_ENV"
-            [ -n "$KEYSTORE_PASS" ] && echo "LORACAR_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
-            [ -n "$KEY_ALIAS" ] && echo "LORACAR_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
-            [ -n "$KEY_PASS" ] && echo "LORACAR_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+            if [ -n "$KEYSTORE_PASS" ]; then
+              echo "LORACAR_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            fi
+            if [ -n "$KEY_ALIAS" ]; then
+              echo "LORACAR_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            fi
+            if [ -n "$KEY_PASS" ]; then
+              echo "LORACAR_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+            fi
           fi
 
       - name: Run Android tests and assemble APK
