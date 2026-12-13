@@ -73,6 +73,7 @@ public class AppWorker extends Thread {
     private final Protocol _protocol;
     private final Transport _transport;
     private final CallLink callLink;
+    private RadioQuality.Signal pendingSignal;
     private final EncryptedCallPackets callPackets;
     private CallAudio callAudio;
     private IOException callReceiveError;
@@ -481,6 +482,10 @@ public class AppWorker extends Thread {
         @Override
         protected void onReceiveCompressedAudio(String src, String dst, byte[] audioFrame) {
             if (callLink != null) {
+                // The firmware sends a signal report just before the KISS data frame.
+                // Consume it even if this frame fails authentication or replay checks.
+                RadioQuality.Signal signal = pendingSignal;
+                pendingSignal = null;
                 try {
                     boolean diagnosticReplay = callLink.isTesting() && callPackets != null
                             && callPackets.hasSeenNonce(audioFrame);
@@ -494,7 +499,7 @@ public class AppWorker extends Thread {
                         Log.i(TAG, "RX type=" + type + " s24=" + Integer.toHexString(s24)
                                 + " len=" + packet.length + " state=" + callLink.state()
                                 + " bw=" + callLink.bandwidthHz());
-                        callLink.receive(packet, SystemClock.elapsedRealtime(), diagnosticReplay);
+                        callLink.receive(packet, SystemClock.elapsedRealtime(), diagnosticReplay, signal);
                     }
                 } catch (IOException error) {
                     callReceiveError = error;
@@ -537,7 +542,7 @@ public class AppWorker extends Thread {
         @Override
         protected void onReceiveSignalLevel(short rssi, short snr) {
             Log.i(TAG, "RX_SIGNAL rssi=" + rssi + " snr=" + snr);
-            if (callLink != null) callLink.noteSignal(rssi, snr);
+            if (callLink != null) pendingSignal = new RadioQuality.Signal(rssi, snr, SystemClock.elapsedRealtime());
             sendRxRadioLevelUpdate(rssi, snr);
         }
 
@@ -598,6 +603,7 @@ public class AppWorker extends Thread {
 
         @Override
         protected void onProtocolRxError() {
+            pendingSignal = null;
             sendStatusUpdate(AppMessage.EV_RX_ERROR, null);
             Log.e(TAG, "Protocol RX error");
         }

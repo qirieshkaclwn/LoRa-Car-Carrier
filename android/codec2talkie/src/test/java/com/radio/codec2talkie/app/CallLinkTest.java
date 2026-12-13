@@ -20,6 +20,9 @@ public class CallLinkTest {
         final List<byte[]> played = new ArrayList<>();
         final List<CallLink.VoiceCodec> playedCodecs = new ArrayList<>();
         byte[] voice = new byte[0];
+        byte[] peerPing;
+        int rssi;
+        int snr;
         int currentBw = 125000;
 
         Peer() {
@@ -63,8 +66,19 @@ public class CallLinkTest {
             while (!outbox.isEmpty()) {
                 byte[] pkt = outbox.removeFirst();
                 int txBw = outboxBw.isEmpty() ? currentBw : outboxBw.removeFirst();
-                if (txBw == peer.currentBw) peer.link.receive(pkt, now);
+                if (txBw != peer.currentBw) continue;
+                if (pkt[6] == 16) peer.peerPing = pkt.clone();
+                peer.link.receive(pkt, now, false, new RadioQuality.Signal(peer.rssi, peer.snr, now));
             }
+        }
+
+        void ping(int rssi, int snr, long now) throws IOException {
+            peerPing[5]++;
+            link.receive(peerPing, now, false, new RadioQuality.Signal(rssi, snr, now));
+        }
+
+        void steadySignal(int rssi, int snr, long now) throws IOException {
+            for (int i = 0; i < 5; i++) ping(rssi, snr, now);
         }
 
         void dropOutgoing() {
@@ -448,6 +462,141 @@ public class CallLinkTest {
     }
 
     @Test
+    public void autoBwRequiresThreeCompatibleSamplesAndResetsOnBandChange() throws Exception {
+        Peer a = new Peer(true, true, true, CallLink.BwMode.AUTO);
+        Peer b = new Peer(true, true, true, CallLink.BwMode.AUTO);
+        a.link.toggle(0);
+        b.link.toggle(0);
+        long now = exchange(a, b, 0, 1200);
+        for (Peer peer : new Peer[]{a, b}) {
+            byte[] incompatible = peer.peerPing.clone();
+            incompatible[7] ^= 1;
+            for (int i = 0; i < 4; i++) {
+                peer.link.receive(incompatible, now, false, new RadioQuality.Signal(-70, 800, now));
+            }
+            peer.ping(-70, 800, now);
+            peer.ping(-70, 800, now);
+        }
+        now = exchange(a, b, now, 500);
+        assertEquals(CallLink.BW_125, a.currentBw);
+        a.ping(-70, 800, now);
+        b.ping(-70, 800, now);
+        now = exchange(a, b, now, 3000);
+        assertEquals(CallLink.BW_250, a.currentBw);
+        a.ping(-125, -900, now);
+        b.ping(-125, -900, now);
+        exchange(a, b, now, 500);
+        assertEquals(CallLink.BW_250, b.currentBw);
+    }
+
+    @Test
+    public void autoBwUsesRealPeriodicBeaconsWhenIdle() throws Exception {
+        Peer a = new Peer(true, true, true, CallLink.BwMode.AUTO);
+        Peer b = new Peer(true, true, true, CallLink.BwMode.AUTO);
+        a.rssi = b.rssi = -72;
+        a.snr = b.snr = 750;
+        a.link.toggle(0);
+        b.link.toggle(0);
+        long now = exchange(a, b, 0, 5000);
+        assertEquals(CallLink.BW_125, a.currentBw);
+        now = exchange(a, b, now, 3500);
+        assertEquals(CallLink.BW_250, a.currentBw);
+        exchange(a, b, now, 10_000);
+        assertEquals(CallLink.BW_500, a.currentBw);
+        assertEquals(CallLink.BW_500, b.currentBw);
+    }
+
+    @Test
+    public void autoBwDoesNotUpgradeAnAsymmetricLink() throws Exception {
+        Peer a = new Peer(true, true, true, CallLink.BwMode.AUTO);
+        Peer b = new Peer(true, true, true, CallLink.BwMode.AUTO);
+        a.rssi = -70;
+        a.snr = 700;
+        b.rssi = -116;
+        b.snr = -500;
+        a.link.toggle(0);
+        b.link.toggle(0);
+        long now = exchange(a, b, 0, 16_000);
+        assertEquals(CallLink.BW_125, a.currentBw);
+        assertEquals(CallLink.BW_125, b.currentBw);
+        b.rssi = a.rssi;
+        b.snr = a.snr;
+        exchange(a, b, now, 25_000);
+        assertEquals(CallLink.BW_500, a.currentBw);
+        assertEquals(CallLink.BW_500, b.currentBw);
+    }
+
+    @Test
+    public void duplexAutoBwUsesValidatedPollsAndReplies() throws Exception {
+        Peer a = new Peer(true, false, true, CallLink.BwMode.AUTO);
+        Peer b = new Peer(true, false, true, CallLink.BwMode.AUTO);
+        a.rssi = b.rssi = -72;
+        a.snr = b.snr = 750;
+        a.link.toggle(0);
+        b.link.toggle(0);
+        long now = exchange(a, b, 0, 12_000);
+        assertEquals(CallLink.BW_500, a.currentBw);
+        assertEquals(CallLink.BW_500, b.currentBw);
+        a.rssi = -119;
+        exchange(a, b, now, 9000);
+        assertEquals(CallLink.BW_125, a.currentBw);
+        assertEquals(CallLink.BW_125, b.currentBw);
+        assertEquals(CallLink.State.ACTIVE, a.link.state());
+    }
+
+    @Test
+    public void voiceOnCurrentBandCancelsAnUnansweredDowngrade() throws Exception {
+        Peer a = new Peer(true, true, true, CallLink.BwMode.AUTO);
+        Peer b = new Peer(true, true, true, CallLink.BwMode.AUTO);
+        a.link.toggle(0);
+        b.link.toggle(0);
+        long now = exchange(a, b, 0, 1200);
+        a.steadySignal(-75, 100, now);
+        b.steadySignal(-75, 100, now);
+        now = exchange(a, b, now, 2300);
+        a.steadySignal(-119, -500, now);
+        a.link.tick(now);
+        a.dropOutgoing();
+        b.voice = new byte[]{1, 42};
+        b.link.setPttTalking(true, now);
+        now = exchange(a, b, now, 2500);
+        assertEquals(CallLink.State.PTT_RECEIVING, a.link.state());
+        assertEquals(CallLink.BW_250, a.currentBw);
+        b.link.setPttTalking(false, now);
+        exchange(a, b, now, 2000);
+        assertEquals(CallLink.BW_125, a.currentBw);
+        assertEquals(CallLink.BW_125, b.currentBw);
+    }
+
+    @Test
+    public void lostPttPacketsLowerBandwidthOnlyAfterTheBurst() throws Exception {
+        Peer a = new Peer(true, true, true, CallLink.BwMode.AUTO);
+        Peer b = new Peer(true, true, true, CallLink.BwMode.AUTO);
+        a.link.toggle(0);
+        b.link.toggle(0);
+        long now = exchange(a, b, 0, 1200);
+        a.steadySignal(-75, 100, now);
+        b.steadySignal(-75, 100, now);
+        now = exchange(a, b, now, 2300);
+        a.voice = new byte[]{1, 42};
+        a.link.setPttTalking(true, now);
+        for (int i = 1; i <= 7; i++) {
+            now += CallLink.PTT_OPUS_SLOT_MS;
+            a.link.tick(now);
+            if (i == 2 || i == 5) a.dropOutgoing();
+            a.deliverTo(b, now);
+            b.link.tick(now);
+            b.deliverTo(a, now);
+            assertEquals(CallLink.BW_250, b.currentBw);
+        }
+        assertEquals(CallLink.State.PTT_RECEIVING, b.link.state());
+        a.link.setPttTalking(false, now);
+        exchange(a, b, now, 1500);
+        assertEquals(CallLink.BW_125, a.currentBw);
+        assertEquals(CallLink.BW_125, b.currentBw);
+    }
+
+    @Test
     public void autoBwUpgradesTo250OpusOnStrongSignalAndDowngradesOnWeakSignal() throws Exception {
         Peer a = new Peer(true, true, true, CallLink.BwMode.AUTO);
         Peer b = new Peer(true, true, true, CallLink.BwMode.AUTO);
@@ -458,8 +607,8 @@ public class CallLinkTest {
         assertEquals(125000, a.link.bandwidthHz());
         assertEquals(125000, b.link.bandwidthHz());
 
-        a.link.noteSignal(-72, 90);
-        b.link.noteSignal(-75, 85);
+        a.steadySignal(-72, 90, now);
+        b.steadySignal(-75, 85, now);
         now = exchange(a, b, now, 1000);
         assertEquals(250000, a.link.bandwidthHz());
         assertEquals(250000, b.link.bandwidthHz());
@@ -474,7 +623,7 @@ public class CallLinkTest {
         a.link.setPttTalking(false, now);
         now = exchange(a, b, now, 400);
 
-        a.link.noteSignal(-116, -500);
+        a.steadySignal(-116, -500, now);
         now = exchange(a, b, now, 1000);
         assertEquals(125000, a.link.bandwidthHz());
         assertEquals(125000, b.link.bandwidthHz());
@@ -490,14 +639,14 @@ public class CallLinkTest {
         long now = exchange(a, b, 0, 1200);
         assertEquals(125000, a.link.bandwidthHz());
 
-        a.link.noteSignal(-70, 90);
-        b.link.noteSignal(-70, 90);
+        a.steadySignal(-70, 90, now);
+        b.steadySignal(-70, 90, now);
         now = exchange(a, b, now, 2500);
         assertEquals(250000, a.link.bandwidthHz());
         assertEquals(250000, b.link.bandwidthHz());
 
-        a.link.noteSignal(-70, 800);
-        b.link.noteSignal(-70, 800);
+        a.steadySignal(-70, 800, now);
+        b.steadySignal(-70, 800, now);
         now = exchange(a, b, now, 600);
         assertEquals(500000, a.link.bandwidthHz());
         assertEquals(500000, b.link.bandwidthHz());
@@ -511,14 +660,14 @@ public class CallLinkTest {
         a.link.setPttTalking(false, now);
         now = exchange(a, b, now, 300);
 
-        a.link.noteSignal(-102, -250);
+        a.steadySignal(-102, -250, now);
         now = exchange(a, b, now, 600);
         assertEquals(250000, a.link.bandwidthHz());
         assertEquals(250000, b.link.bandwidthHz());
         assertEquals(CallLink.VoiceCodec.OPUS, a.link.activeCodec());
 
         now = exchange(a, b, now, 1000);
-        a.link.noteSignal(-116, -500);
+        a.steadySignal(-116, -500, now);
         now = exchange(a, b, now, 600);
         assertEquals(125000, a.link.bandwidthHz());
         assertEquals(125000, b.link.bandwidthHz());
@@ -532,8 +681,8 @@ public class CallLinkTest {
         a.link.toggle(0);
         b.link.toggle(0);
         long now = exchange(a, b, 0, 1200);
-        a.link.noteSignal(-70, 90);
-        b.link.noteSignal(-70, 90);
+        a.steadySignal(-70, 90, now);
+        b.steadySignal(-70, 90, now);
         now = exchange(a, b, now, 1000);
         assertEquals(250000, a.link.bandwidthHz());
 
@@ -553,11 +702,11 @@ public class CallLinkTest {
         a.link.toggle(0);
         b.link.toggle(0);
         long now = exchange(a, b, 0, 1200);
-        a.link.noteSignal(-70, 90);
-        b.link.noteSignal(-70, 90);
+        a.steadySignal(-70, 90, now);
+        b.steadySignal(-70, 90, now);
         now = exchange(a, b, now, 2500);
-        a.link.noteSignal(-70, 800);
-        b.link.noteSignal(-70, 800);
+        a.steadySignal(-70, 800, now);
+        b.steadySignal(-70, 800, now);
         now = exchange(a, b, now, 600);
         assertEquals(500000, a.link.bandwidthHz());
         assertEquals(500000, b.link.bandwidthHz());
@@ -579,8 +728,8 @@ public class CallLinkTest {
         a.link.toggle(0);
         b.link.toggle(0);
         long now = exchange(a, b, 0, 1200);
-        a.link.noteSignal(-70, 90);
-        b.link.noteSignal(-70, 90);
+        a.steadySignal(-70, 90, now);
+        b.steadySignal(-70, 90, now);
         a.link.tick(now);
         b.link.tick(now);
         Peer initiator = !a.outbox.isEmpty() ? a : b;
@@ -607,17 +756,17 @@ public class CallLinkTest {
         a.link.toggle(0);
         b.link.toggle(0);
         long now = exchange(a, b, 0, 1200);
-        a.link.noteSignal(-70, 90);
-        b.link.noteSignal(-70, 90);
+        a.steadySignal(-70, 90, now);
+        b.steadySignal(-70, 90, now);
         now = exchange(a, b, now, 2500);
-        a.link.noteSignal(-70, 800);
-        b.link.noteSignal(-70, 800);
+        a.steadySignal(-70, 800, now);
+        b.steadySignal(-70, 800, now);
         now = exchange(a, b, now, 600);
         assertEquals(500000, a.link.bandwidthHz());
         assertEquals(500000, b.link.bandwidthHz());
 
         // Peer a downgrades to 250 without b hearing BW_REQ; b rescans after BW_IDLE_RESCAN_MS and reunites on 250.
-        a.link.noteSignal(-102, -250);
+        a.steadySignal(-102, -250, now);
         for (long end = now + 1600; now < end; now += 25) {
             a.link.tick(now);
             b.link.tick(now);
@@ -638,11 +787,11 @@ public class CallLinkTest {
         a.link.toggle(0);
         b.link.toggle(0);
         long now = exchange(a, b, 0, 1200);
-        a.link.noteSignal(-70, 90);
-        b.link.noteSignal(-70, 90);
+        a.steadySignal(-70, 90, now);
+        b.steadySignal(-70, 90, now);
         now = exchange(a, b, now, 2500);
-        a.link.noteSignal(-70, 800);
-        b.link.noteSignal(-70, 800);
+        a.steadySignal(-70, 800, now);
+        b.steadySignal(-70, 800, now);
         now = exchange(a, b, now, 600);
         assertEquals(500000, b.link.bandwidthHz());
 
@@ -689,8 +838,8 @@ public class CallLinkTest {
         a.outboxBw.clear();
         b.outbox.clear();
         b.outboxBw.clear();
-        a.link.noteSignal(-70, 90);
-        b.link.noteSignal(-70, 90);
+        a.steadySignal(-70, 90, now);
+        b.steadySignal(-70, 90, now);
         a.link.tick(now);
         b.link.tick(now);
         Peer initiator = !a.outbox.isEmpty() ? a : b;
@@ -726,8 +875,8 @@ public class CallLinkTest {
         a.link.toggle(0);
         b.link.toggle(0);
         long now = exchange(a, b, 0, 1200);
-        a.link.noteSignal(-70, 90);
-        b.link.noteSignal(-70, 90);
+        a.steadySignal(-70, 90, now);
+        b.steadySignal(-70, 90, now);
         now = exchange(a, b, now, 1000);
         assertEquals(250000, b.link.bandwidthHz());
 
@@ -748,11 +897,11 @@ public class CallLinkTest {
         a.link.toggle(0);
         b.link.toggle(0);
         long now = exchange(a, b, 0, 1200);
-        a.link.noteSignal(-70, 90);
-        b.link.noteSignal(-70, 90);
+        a.steadySignal(-70, 90, now);
+        b.steadySignal(-70, 90, now);
         now = exchange(a, b, now, 2500);
-        a.link.noteSignal(-70, 800);
-        b.link.noteSignal(-70, 800);
+        a.steadySignal(-70, 800, now);
+        b.steadySignal(-70, 800, now);
         now = exchange(a, b, now, 600);
         assertEquals(500000, b.link.bandwidthHz());
 

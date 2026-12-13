@@ -131,9 +131,7 @@ public final class CallLink {
     private final BwMode bwMode;
     private int bandwidthHz;
     private boolean peerAutoBw;
-    private int lastRssi;
-    private int lastSnr;
-    private boolean hasSignalSample;
+    private final RadioQuality quality = new RadioQuality();
     private long bwCooldownUntil;
     private int bwPendingTarget;
     private int bwPendingRetries;
@@ -224,12 +222,6 @@ public final class CallLink {
 
     int bandwidthHz() {
         return bandwidthHz;
-    }
-
-    void noteSignal(int rssi, int snr) {
-        lastRssi = rssi;
-        lastSnr = snr;
-        hasSignalSample = true;
     }
 
     VoiceCodec activeCodec() {
@@ -353,7 +345,7 @@ public final class CallLink {
         adaptive = false;
         supportsMedium = false;
         peerAutoBw = false;
-        hasSignalSample = false;
+        quality.reset();
         bwPendingTarget = 0;
         bwPendingRetries = 0;
         bwConfirmDeadline = 0;
@@ -454,6 +446,7 @@ public final class CallLink {
                         if (sequence != 0) {
                             measuredTurns++;
                             if (!timelyReply) missedTurns++;
+                            quality.turn(timelyReply, now);
                             if (adaptive) updateQuality();
                         }
                         timelyReply = false;
@@ -597,6 +590,10 @@ public final class CallLink {
     }
 
     void receive(byte[] bytes, long now, boolean diagnosticReplay) throws IOException {
+        receive(bytes, now, diagnosticReplay, null);
+    }
+
+    void receive(byte[] bytes, long now, boolean diagnosticReplay, RadioQuality.Signal signal) throws IOException {
         if (bytes.length < HEADER || bytes.length > HEADER + MAX_VOICE) return;
         int pktSession24 = readUInt24(bytes, 0);
         int type = bytes[6] & 0xff;
@@ -672,7 +669,7 @@ public final class CallLink {
             if (bwPacket) {
                 receiveBwControl(pktSession24, type, id, now);
             } else if (pttPacket) {
-                receivePtt(pktSession24, type, id, bytes, size, packetCodec, now);
+                receivePtt(pktSession24, type, id, bytes, size, packetCodec, now, signal);
             }
             return;
         }
@@ -736,6 +733,8 @@ public final class CallLink {
                 && id > sequence) {
             measuredTurns += id - sequence;
             missedTurns += id - sequence - 1;
+            quality.sample(signal, now);
+            quality.receivedAfter(sequence == 0 ? 0 : id - sequence - 1, now);
             sequence = id;
             deadline = now + ACTIVE_TIMEOUT_MS;
             selectCodec(packetCodec);
@@ -748,6 +747,7 @@ public final class CallLink {
             play(bytes, packetCodec);
         } else if (type == REPLY && caller && phase == Phase.ACTIVE
                 && id > lastReply && id <= sequence && sequence - id <= 1) {
+            quality.sample(signal, now);
             lastReply = id;
             if (id == sequence) {
                 long roundTrip = now - lastPollAt;
@@ -761,14 +761,17 @@ public final class CallLink {
     }
 
     private void notePttPeer(int pktSession24, long now) {
-        if (pktSession24 != lastPeerNodeId) peerAutoBw = false;
+        if (pktSession24 != lastPeerNodeId) {
+            peerAutoBw = false;
+            quality.reset();
+        }
         lastPeerNodeId = pktSession24;
         lastPeerHeardAt = now;
         bwIdleScanAt = now + BW_IDLE_RESCAN_MS;
     }
 
     private void receivePtt(int pktSession24, int type, int id, byte[] bytes, int size,
-                            VoiceCodec packetCodec, long now) throws IOException {
+                            VoiceCodec packetCodec, long now, RadioQuality.Signal signal) throws IOException {
         boolean ping = type == PTT_PING;
         if (ping) {
             if ((id >>> 24) != (protoVersion & 0xff) || !peerFlagsCompatible(id)) return;
@@ -780,7 +783,7 @@ public final class CallLink {
                 }
                 // Answer the probe on this band before negotiating a change.
                 bwCooldownUntil = Math.max(bwCooldownUntil, now + BW_SCAN_LISTEN_MS);
-                hasSignalSample = false;
+                quality.reset();
             }
         } else {
             if ((protoVersion & OPEN_FLAG) != 0 && (pktSession24 != lastPeerNodeId
@@ -799,15 +802,22 @@ public final class CallLink {
             nextPttPingAt = now + (ping ? 80 : 400);
         }
         notePttPeer(pktSession24, now);
+        quality.sample(signal, now);
         if (bwPendingTarget == 0 && bandwidthHz > BW_125) bwConfirmDeadline = 0;
         if (ping) {
             readCodecCapabilities(id);
             return;
         }
 
-        if (bwPendingTarget > bandwidthHz) bwPendingTarget = 0;
+        // A peer transmitting on this band did not hear our request. Retrying
+        // or forcing a pending downgrade would cut off the rest of the burst.
+        if (bwPendingTarget != 0) {
+            bwPendingTarget = 0;
+            bwConfirmDeadline = 0;
+        }
         boolean end = type == PTT_END || type == PTT_END_1300
                 || type == PTT_OPUS_END || type == PTT_OPUS_HQ_END;
+        if (!end) quality.receivedAfter(pttRxSeq == 0 ? 0 : id - pttRxSeq - 1, now);
         if (!end && pttRxSeq != 0) {
             measuredTurns += id - pttRxSeq;
             missedTurns += id - pttRxSeq - 1;
@@ -836,7 +846,7 @@ public final class CallLink {
             bwConfirmDeadline = 0;
             bwPendingTarget = 0;
             bwCooldownUntil = now + (bwConfirmRevertTo < bandwidthHz ? BW_RETRY_COOLDOWN_MS : BW_COOLDOWN_MS);
-            hasSignalSample = false;
+            quality.reset();
             // Stay on the fallback band long enough for the other peer to rescan.
             if (pttMode) bwIdleScanAt = now + BW_IDLE_RESCAN_MS;
             applyBandwidth(bwConfirmRevertTo);
@@ -882,7 +892,7 @@ public final class CallLink {
             lastPeerHeardAt = 0;
             lastPeerNodeId = 0;
             peerAutoBw = false;
-            hasSignalSample = false;
+            quality.reset();
             bwCooldownUntil = now + BW_COOLDOWN_MS;
             bwIdleScanAt = now + BW_IDLE_RESCAN_MS + random.nextInt(1500);
             applyBandwidth(BW_125);
@@ -896,28 +906,21 @@ public final class CallLink {
         boolean upgradeInitiator = pttMode
                 ? (lastPeerNodeId != 0 && session24 < lastPeerNodeId)
                 : caller;
-        if (bandwidthHz == BW_125 && upgradeInitiator && now >= bwCooldownUntil
-                && hasSignalSample && lastRssi >= BW_UPGRADE_250_RSSI && lastSnr >= BW_UPGRADE_250_SNR) {
+        if (bandwidthHz == BW_500 && quality.shouldDowngrade(BW_DOWNGRADE_250_RSSI, BW_DOWNGRADE_250_SNR, now)) {
+            startBwRequest(BW_250, false, now);
+        } else if (bandwidthHz == BW_250 && quality.shouldDowngrade(BW_DOWNGRADE_125_RSSI, BW_DOWNGRADE_125_SNR, now)) {
+            startBwRequest(BW_125, false, now);
+        } else if (bandwidthHz == BW_125 && upgradeInitiator && now >= bwCooldownUntil
+                && quality.canUpgrade(BW_UPGRADE_250_RSSI, BW_UPGRADE_250_SNR, now)) {
             startBwRequest(BW_250, true, now);
         } else if (bandwidthHz == BW_250 && upgradeInitiator && now >= bwCooldownUntil
-                && hasSignalSample && lastRssi >= BW_UPGRADE_500_RSSI && lastSnr >= BW_UPGRADE_500_SNR) {
+                && quality.canUpgrade(BW_UPGRADE_500_RSSI, BW_UPGRADE_500_SNR, now)) {
             startBwRequest(BW_500, true, now);
-        } else if (bandwidthHz == BW_500) {
-            boolean weakSignal = hasSignalSample
-                    && (lastRssi <= BW_DOWNGRADE_250_RSSI || lastSnr <= BW_DOWNGRADE_250_SNR);
-            if (weakSignal || (!pttMode && missedInARow >= 2)) {
-                startBwRequest(BW_250, false, now);
-            }
-        } else if (bandwidthHz == BW_250) {
-            boolean weakSignal = hasSignalSample
-                    && (lastRssi <= BW_DOWNGRADE_125_RSSI || lastSnr <= BW_DOWNGRADE_125_SNR);
-            if (weakSignal || (!pttMode && missedInARow >= 2)) {
-                startBwRequest(BW_125, false, now);
-            }
         }
     }
 
     private void startBwScan(long now) throws IOException {
+        quality.reset();
         bwScanStage = 2;
         bwScanProbeSent = false;
         bwScanNextAt = now + BW_SCAN_SETTLE_MS;
@@ -929,7 +932,7 @@ public final class CallLink {
         bwScanStage = 0;
         bwScanProbeSent = false;
         peerAutoBw = false;
-        hasSignalSample = false;
+        quality.reset();
         nextPttPingAt = now + 100;
         bwIdleScanAt = now + BW_IDLE_RESCAN_MS + random.nextInt(1500);
         applyBandwidth(BW_125);
@@ -957,13 +960,17 @@ public final class CallLink {
         if (phase == Phase.ACCEPTING) setPhase(Phase.ACTIVE);
         if (!pttMode) deadline = now + ACTIVE_TIMEOUT_MS;
         if (type == BW_REQ) {
-            if (targetBw > bandwidthHz && pttMode && (pttPhase != PttPhase.IDLE || pttRequested)) return;
+            if (targetBw > bandwidthHz) {
+                if (pttMode && (pttPhase != PttPhase.IDLE || pttRequested)) return;
+                if (targetBw == BW_500
+                        ? quality.refuseUpgrade(BW_DOWNGRADE_250_RSSI, BW_DOWNGRADE_250_SNR, now)
+                        : quality.refuseUpgrade(BW_DOWNGRADE_125_RSSI, BW_DOWNGRADE_125_SNR, now)) return;
+            }
             send(BW_ACK, targetBw, EMPTY);
             bwPendingTarget = 0;
             if (targetBw != bandwidthHz) {
                 int previousBw = bandwidthHz;
                 applyBandwidth(targetBw);
-                hasSignalSample = false;
                 if (targetBw > previousBw) {
                     bwConfirmRevertTo = previousBw;
                     bwConfirmDeadline = now + BW_CONFIRM_MS;
@@ -977,7 +984,6 @@ public final class CallLink {
             bwPendingTarget = 0;
             bwConfirmDeadline = 0;
             applyBandwidth(targetBw);
-            hasSignalSample = false;
             if (upgrade) {
                 bwCooldownUntil = now + 2000;
                 if (pttMode) {
@@ -996,6 +1002,7 @@ public final class CallLink {
         if (bandwidthHz == nextBandwidthHz) return;
         wire.setBandwidth(nextBandwidthHz);
         bandwidthHz = nextBandwidthHz;
+        quality.reset();
         if (pttMode) pttTxCodec = desiredPttTxCodec();
         wire.bandwidthChanged(nextBandwidthHz);
     }
