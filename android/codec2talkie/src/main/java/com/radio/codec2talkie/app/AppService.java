@@ -76,6 +76,14 @@ public class AppService extends Service {
         if (_appWorker != null) _appWorker.toggleVoiceChannel();
     }
 
+    public void togglePacketTest() {
+        if (_appWorker != null) _appWorker.togglePacketTest();
+    }
+
+    public void setPttTalking(boolean talking) {
+        if (_appWorker != null) _appWorker.setPttTalking(talking);
+    }
+
     private void updateCall(CallLink.State state) {
         callState = state;
         int text;
@@ -83,6 +91,10 @@ public class AppService extends Service {
             case WAITING: text = R.string.loracar_channel_waiting; break;
             case ACTIVE: text = R.string.loracar_channel_active; break;
             case ACTIVE_LOW: text = R.string.loracar_channel_active_low; break;
+            case ACTIVE_MEDIUM: text = R.string.loracar_channel_active_medium; break;
+            case PTT_READY: text = R.string.loracar_ptt_ready; break;
+            case PTT_TALKING: text = R.string.loracar_sending; break;
+            case PTT_RECEIVING: text = R.string.loracar_receiving; break;
             default: text = R.string.loracar_ready;
         }
         if (_notificationManager != null) showServiceNotification(text, R.drawable.ic_app_action);

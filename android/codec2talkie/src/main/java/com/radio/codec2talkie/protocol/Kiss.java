@@ -175,7 +175,9 @@ public class Kiss implements Protocol {
         String freqTx = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_FREQUENCY_TX, "433775000");
         if (!_sharedPreferences.getBoolean(PreferenceKeys.KISS_EXTENSIONS_RADIO_SPLIT_FREQ, false)) freqTx = freq;
         String modType = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_MOD, "0");
-        String bw = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_BANDWIDTH, "125000");
+        String bwMode = _sharedPreferences.getString(PreferenceKeys.APP_BW_MODE, "auto");
+        String bw = "500000".equals(bwMode) ? "500000"
+                : ("250000".equals(bwMode) ? "250000" : "125000");
         String sf = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_SF, "7");
         String cr = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_CR, "5");
         String pwr = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_POWER, "10");
@@ -205,6 +207,38 @@ public class Kiss implements Protocol {
         ContextCompat.registerReceiver(_context, onModemRebootRequested,
                 new IntentFilter(PreferenceKeys.KISS_EXTENSIONS_ACTION_REBOOT_REQUESTED),
                 ContextCompat.RECEIVER_NOT_EXPORTED);
+    }
+
+    public void setRadioBandwidth(int bandwidthHz) throws IOException {
+        if (!_isExtendedMode || _sharedPreferences == null) return;
+        String freq = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_FREQUENCY, "433920000");
+        String freqTx = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_FREQUENCY_TX, "433920000");
+        if (!_sharedPreferences.getBoolean(PreferenceKeys.KISS_EXTENSIONS_RADIO_SPLIT_FREQ, false)) freqTx = freq;
+        String modType = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_MOD, "0");
+        String sf = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_SF, "7");
+        String cr = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_CR, "5");
+        String pwr = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_POWER, "17");
+        String sync = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_SYNC, "12");
+        byte crc = (byte)(_sharedPreferences.getBoolean(PreferenceKeys.KISS_EXTENSIONS_RADIO_CRC, true) ? 1 : 0);
+        String fskBitRate = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_FSK_BIT_RATE, "4800");
+        String fskFreqDev = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_FSK_FREQ_DEV, "1200");
+        String fskRxBw = _sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_FSK_RX_BW, "9700");
+
+        ByteBuffer rawBuffer = ByteBuffer.allocate(KISS_RADIO_CONTROL_COMMAND_SIZE);
+        rawBuffer.putInt(Integer.parseInt(freq))
+                .putInt(Integer.parseInt(freqTx))
+                .put(Byte.parseByte(modType))
+                .putShort(Short.parseShort(pwr))
+                .putInt(bandwidthHz)
+                .putShort(Short.parseShort(sf))
+                .putShort(Short.parseShort(cr))
+                .putShort(Short.parseShort(sync, 16))
+                .put(crc)
+                .putInt(Integer.parseInt(fskBitRate))
+                .putInt(Integer.parseInt(fskFreqDev))
+                .putInt(Integer.parseInt(fskRxBw))
+                .rewind();
+        send(KISS_CMD_SET_HARDWARE, rawBuffer.array());
     }
 
     public final BroadcastReceiver onModemRebootRequested = new BroadcastReceiver() {

@@ -9,7 +9,14 @@ public class Dsp {
     private float hpfX1, hpfX2, hpfY1, hpfY2; // High-pass states
     private float lpfX1, lpfX2, lpfY1, lpfY2; // Low-pass states
 
+    private static final float[] DECIMATE_LPF = {
+            -0.0046f, 0.0000f, 0.0176f, 0.0000f, -0.0587f, 0.0000f, 0.2957f, 0.5000f,
+            0.2957f, 0.0000f, -0.0587f, 0.0000f, 0.0176f, 0.0000f, -0.0046f
+    };
+
     private final int _sampleRate;
+    private final float[] _decimateTail = new float[DECIMATE_LPF.length - 1];
+    private float _agcGain = 1.0f;
 
     public Dsp(int sampleRate, float lowCutoffFrequency, float highCutoffFrequency) {
         _sampleRate = sampleRate;
@@ -83,13 +90,42 @@ public class Dsp {
             lpfY2 = lpfY1;
             lpfY1 = z0;
 
-            // Store the filtered sample back into the buffer
-            pcmBuffer[i] = (short)z0;
+            // Clamp the filtered sample so filter overshoot does not wrap around int16.
+            int sample = Math.round(z0);
+            if (sample > Short.MAX_VALUE) {
+                sample = Short.MAX_VALUE;
+            } else if (sample < Short.MIN_VALUE) {
+                sample = Short.MIN_VALUE;
+            }
+            pcmBuffer[i] = (short) sample;
         }
     }
 
     public void downSamplePcm(short[] inputSamples, short[] outputSamples, int originalRate, int targetRate) {
         int sampleRatio = originalRate / targetRate;
+        if (sampleRatio == 2) {
+            int outputIndex = 0;
+            int tailLen = _decimateTail.length;
+            for (int i = 0; i + 1 < inputSamples.length && outputIndex < outputSamples.length; i += 2) {
+                float acc = 0.0f;
+                for (int tap = 0; tap < DECIMATE_LPF.length; tap++) {
+                    int idx = i - tailLen + tap;
+                    float s = idx >= 0 ? inputSamples[idx] : _decimateTail[tailLen + idx];
+                    acc += s * DECIMATE_LPF[tap];
+                }
+                int clamped = Math.round(acc);
+                if (clamped > Short.MAX_VALUE) clamped = Short.MAX_VALUE;
+                else if (clamped < Short.MIN_VALUE) clamped = Short.MIN_VALUE;
+                outputSamples[outputIndex++] = (short) clamped;
+            }
+            if (inputSamples.length >= tailLen) {
+                int start = inputSamples.length - tailLen;
+                for (int k = 0; k < tailLen; k++) {
+                    _decimateTail[k] = inputSamples[start + k];
+                }
+            }
+            return;
+        }
 
         int outputIndex = 0;
 
@@ -105,6 +141,30 @@ public class Dsp {
             }
 
             outputSamples[outputIndex++] = (short) (sum / count); // Average value
+        }
+    }
+
+    /** Gently normalizes active speech toward target RMS without boosting silence. */
+    public void levelSpeech(short[] samples) {
+        long energy = 0;
+        int peak = 0;
+        for (short s : samples) {
+            int abs = Math.abs(s);
+            if (abs > peak) peak = abs;
+            energy += (long) s * s;
+        }
+        double rms = Math.sqrt((double) energy / Math.max(1, samples.length));
+        float desiredGain = rms >= 220.0 ? (float) Math.min(3.5, Math.max(0.5, 3200.0 / rms)) : 1.0f;
+        if (peak > 0 && peak * desiredGain > 26000.0f) {
+            desiredGain = 26000.0f / peak;
+        }
+        float alpha = desiredGain < _agcGain ? 0.35f : 0.12f;
+        _agcGain += (desiredGain - _agcGain) * alpha;
+        for (int i = 0; i < samples.length; i++) {
+            int scaled = Math.round(samples[i] * _agcGain);
+            if (scaled > Short.MAX_VALUE) scaled = Short.MAX_VALUE;
+            else if (scaled < Short.MIN_VALUE) scaled = Short.MIN_VALUE;
+            samples[i] = (short) scaled;
         }
     }
 

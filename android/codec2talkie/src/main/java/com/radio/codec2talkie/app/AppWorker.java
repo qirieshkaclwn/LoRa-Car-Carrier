@@ -124,34 +124,38 @@ public class AppWorker extends Thread {
         _transport = TransportFactory.create(transportType, context);
         if (transportType == TransportFactory.TransportType.BLE) {
             _protocol = new Kiss();
-            try {
-                byte[] key = CallKeyStore.load(context);
-                try {
-                    callPackets = new EncryptedCallPackets(key);
-                } finally {
-                    Arrays.fill(key, (byte)0);
-                }
-            } catch (GeneralSecurityException | IllegalArgumentException invalidKey) {
-                throw new IOException("Call key unavailable", invalidKey);
-            }
+            boolean encrypted = _sharedPreferences.getBoolean(PreferenceKeys.APP_CHANNEL_ENCRYPTION, true);
+            boolean pttMode = _sharedPreferences.getBoolean(PreferenceKeys.APP_PTT_MODE, true);
+            boolean pttHighRate = !"8".equals(_sharedPreferences.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_SF, "7"));
+            String bwPref = _sharedPreferences.getString(PreferenceKeys.APP_BW_MODE, "auto");
+            CallLink.BwMode bwMode = "500000".equals(bwPref) ? CallLink.BwMode.FIXED_500
+                    : ("250000".equals(bwPref) ? CallLink.BwMode.FIXED_250
+                            : ("125000".equals(bwPref) ? CallLink.BwMode.FIXED_125 : CallLink.BwMode.AUTO));
+            callPackets = encrypted ? loadCallPackets(context) : null;
             callLink = new CallLink(new CallLink.Wire() {
                 @Override public void send(byte[] packet) throws IOException {
                     try {
-                        _protocol.sendData(null, null, null, callPackets.seal(packet));
+                        _protocol.sendData(null, null, null, encrypted ? callPackets.seal(packet) : packet);
                     } catch (GeneralSecurityException error) {
                         throw new IOException("Could not authenticate the packet", error);
                     }
                 }
-                @Override public void play(byte[] voice, boolean low) {
-                    callAudio.play(voice, low);
+                @Override public void play(byte[] voice, CallLink.VoiceCodec codec) {
+                    callAudio.play(voice, codec);
                 }
-                @Override public byte[] takeVoice(boolean low) {
-                    return callAudio.takeVoice(low);
+                @Override public byte[] takeVoice(CallLink.VoiceCodec codec) {
+                    return callAudio.takeVoice(codec);
                 }
                 @Override public void stateChanged(CallLink.State state) {
                     updateCallState(state);
                 }
-            });
+                @Override public void setBandwidth(int bandwidthHz) throws IOException {
+                    ((Kiss)_protocol).setRadioBandwidth(bandwidthHz);
+                }
+                @Override public void bandwidthChanged(int bandwidthHz) {
+                    sendCallStateMessage(callLink.state());
+                }
+            }, encrypted, pttMode, pttHighRate, bwMode);
         } else {
             _protocol = ProtocolFactory.create(context);
             callLink = null;
@@ -164,6 +168,19 @@ public class AppWorker extends Thread {
         int audioSource = Integer.parseInt(_sharedPreferences.getString(PreferenceKeys.APP_AUDIO_SOURCE, "6"));
         int audioDestination = Integer.parseInt(_sharedPreferences.getString(PreferenceKeys.APP_AUDIO_DESTINATION, "1"));
         constructSystemAudioDevices(transportType, audioSource, audioDestination);
+    }
+
+    private static EncryptedCallPackets loadCallPackets(Context context) throws IOException {
+        try {
+            byte[] key = CallKeyStore.load(context);
+            try {
+                return new EncryptedCallPackets(key);
+            } finally {
+                Arrays.fill(key, (byte) 0);
+            }
+        } catch (GeneralSecurityException | IllegalArgumentException invalidKey) {
+            throw new IOException("Call key unavailable", invalidKey);
+        }
     }
 
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
@@ -252,9 +269,22 @@ public class AppWorker extends Thread {
         if (handler != null && callLink != null) handler.sendEmptyMessage(AppMessage.CMD_TOGGLE_VOICE_CHANNEL.toInt());
     }
 
+    public void togglePacketTest() {
+        Handler handler = _onMessageReceived;
+        if (handler != null && callLink != null) handler.sendEmptyMessage(AppMessage.CMD_TOGGLE_PACKET_TEST.toInt());
+    }
+
+    public void setPttTalking(boolean talking) {
+        Handler handler = _onMessageReceived;
+        if (handler != null && callLink != null) {
+            handler.sendMessage(handler.obtainMessage(
+                    talking ? AppMessage.CMD_PTT_START.toInt() : AppMessage.CMD_PTT_STOP.toInt()));
+        }
+    }
+
     private void updateCallState(CallLink.State state) {
         AudioManager audio = (AudioManager)_context.getSystemService(Context.AUDIO_SERVICE);
-        if (state.isActive()) {
+        if (state.isActive() && !callLink.isPacketTest()) {
             if (audio != null && !callAudioMode) {
                 previousAudioMode = audio.getMode();
                 audio.setMode(AudioManager.MODE_IN_COMMUNICATION);
@@ -263,12 +293,26 @@ public class AppWorker extends Thread {
                     selectCallSpeaker(audio);
                 }
             }
+            callAudio.setTransmitAllowed(!state.isPtt() || state == CallLink.State.PTT_TALKING);
             callAudio.start();
         } else {
+            callAudio.setTransmitAllowed(false);
             callAudio.stop();
             restoreAudioMode(audio);
         }
-        Message message = _onWorkerStateChanged.obtainMessage(AppMessage.EV_CALL_STATE.toInt(), state.ordinal(), 0);
+        sendCallStateMessage(state);
+    }
+
+    private void sendCallStateMessage(CallLink.State state) {
+        int bwCode = 0;
+        int packedInfo = 0;
+        if (callLink != null) {
+            bwCode = callLink.bandwidthHz() == CallLink.BW_500 ? 2
+                    : (callLink.bandwidthHz() == CallLink.BW_250 ? 1 : 0);
+            packedInfo = (callLink.activeCodec().ordinal() & 0xff) | (bwCode << 8);
+        }
+        Message message = _onWorkerStateChanged.obtainMessage(
+                AppMessage.EV_CALL_STATE.toInt(), state.ordinal(), packedInfo);
         message.sendToTarget();
     }
 
@@ -419,8 +463,11 @@ public class AppWorker extends Thread {
         protected void onReceiveCompressedAudio(String src, String dst, byte[] audioFrame) {
             if (callLink != null) {
                 try {
-                    byte[] authenticated = callPackets.open(audioFrame);
-                    if (authenticated != null) callLink.receive(authenticated, SystemClock.elapsedRealtime());
+                    boolean diagnosticReplay = callLink.isTesting() && callPackets != null
+                            && callPackets.hasSeenNonce(audioFrame);
+                    byte[] packet = callPackets == null ? audioFrame
+                            : callPackets.open(audioFrame, diagnosticReplay);
+                    if (packet != null) callLink.receive(packet, SystemClock.elapsedRealtime(), diagnosticReplay);
                 } catch (IOException error) {
                     callReceiveError = error;
                 } catch (GeneralSecurityException error) {
@@ -461,6 +508,7 @@ public class AppWorker extends Thread {
 
         @Override
         protected void onReceiveSignalLevel(short rssi, short snr) {
+            if (callLink != null) callLink.noteSignal(rssi, snr);
             sendRxRadioLevelUpdate(rssi, snr);
         }
 
@@ -637,9 +685,23 @@ public class AppWorker extends Thread {
         if (callLink != null) {
             _protocol.receive();
             if (callReceiveError != null) throw callReceiveError;
-            if (callLink.state().isActive()) callAudio.tick();
+            if (callLink.state().isActive() && !callLink.isPacketTest()) callAudio.tick();
             long now = SystemClock.elapsedRealtime();
             callLink.tick(now);
+            if (callLink.isPacketTest()) {
+                if (callLink.reportPacketTest(now)) {
+                    PacketTest test = callLink.packetTest();
+                    Message report = _onWorkerStateChanged.obtainMessage(AppMessage.EV_PACKET_TEST.toInt(),
+                            callLink.isTesting() ? 1 : 0, callLink.packetTestSecondsLeft(now));
+                    report.getData().putInt("sent", test.sent);
+                    report.getData().putInt("received", test.received);
+                    report.getData().putInt("missing", test.missing());
+                    report.getData().putInt("outOfOrder", test.outOfOrder);
+                    report.getData().putInt("duplicates", test.duplicates);
+                    report.sendToTarget();
+                }
+                return;
+            }
             CallLink.Metrics metrics = callLink.metrics(now);
             if (metrics != null) {
                 Message message = _onWorkerStateChanged.obtainMessage(AppMessage.EV_CHANNEL_METRICS.toInt(),
@@ -678,8 +740,18 @@ public class AppWorker extends Thread {
                 case CMD_PROCESS:
                     processRxTx();
                     break;
+                case CMD_TOGGLE_PACKET_TEST:
+                    callLink.togglePacketTest(SystemClock.elapsedRealtime());
+                    break;
                 case CMD_TOGGLE_VOICE_CHANNEL:
+                    if (callLink.isTesting()) break;
                     callLink.toggle(SystemClock.elapsedRealtime());
+                    break;
+                case CMD_PTT_START:
+                    if (!callLink.isTesting()) callLink.setPttTalking(true, SystemClock.elapsedRealtime());
+                    break;
+                case CMD_PTT_STOP:
+                    if (!callLink.isTesting()) callLink.setPttTalking(false, SystemClock.elapsedRealtime());
                     break;
                 case CMD_QUIT:
                     quitProcessing();
@@ -747,6 +819,7 @@ public class AppWorker extends Thread {
             _protocol.initialize(_transport, _context, _protocolCallback);
             if (callLink != null) {
                 callAudio = new CallAudio(_systemAudioRecorder, _systemAudioPlayer);
+                callAudio.setPttMode(callLink.isPttMode());
                 if (TestAudioSource.hasAudio()) callAudio.setTestAudio(TestAudioSource.copyPcm());
             } else {
                 _systemAudioPlayer.play();

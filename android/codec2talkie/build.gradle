@@ -14,8 +14,8 @@ android {
         applicationId "ru.qirieshka.loracar"
         minSdkVersion 23
         targetSdkVersion 35
-        versionCode 11
-        versionName "2.2.1"
+        versionCode 24
+        versionName "6.0.0"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }

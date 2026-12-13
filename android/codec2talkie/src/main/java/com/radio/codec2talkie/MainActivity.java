@@ -23,8 +23,11 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.Messenger;
 import android.os.PersistableBundle;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
@@ -35,6 +38,7 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.appcompat.widget.SwitchCompat;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
@@ -55,9 +59,7 @@ import com.radio.codec2talkie.settings.PreferenceKeys;
 import com.radio.codec2talkie.transport.TransportFactory;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -79,11 +81,21 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
     private boolean ready;
     private boolean stopping;
     private Button call;
+    private Button leaveButton;
+    private Button pttTestButton;
+    private boolean pttTestTransmitting;
     private CallLink.State callState = CallLink.State.IDLE;
+    private CallLink.VoiceCodec activeCodec = CallLink.VoiceCodec.HIGH;
+    private int activeBwKhz = 125;
     private Button connect;
     private Button keyButton;
     private Button settingsButton;
+    private TextView encryptionStatus;
     private Button testButton;
+    private TextToSpeech testTts;
+    private Button packetTestButton;
+    private TextView packetTestResult;
+    private boolean packetTestRunning;
     private boolean starting;
     private TextView radioState;
     private TextView deviceName;
@@ -105,6 +117,27 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
             case EV_CALL_STATE:
                 if (!callState.isActive()) channelMetrics.setText(R.string.loracar_channel_measuring);
                 callState = CallLink.State.values()[message.arg1];
+                int codecIndex = message.arg2 & 0xff;
+                CallLink.VoiceCodec[] codecs = CallLink.VoiceCodec.values();
+                activeCodec = codecIndex >= 0 && codecIndex < codecs.length
+                        ? codecs[codecIndex] : CallLink.VoiceCodec.HIGH;
+                int bwCode = (message.arg2 >>> 8) & 0x03;
+                activeBwKhz = bwCode == 2 ? 500 : (bwCode == 1 ? 250 : 125);
+                updateCallState();
+                break;
+            case EV_PACKET_TEST:
+                packetTestRunning = message.arg1 != 0;
+                Bundle packetCounts = message.getData();
+                String testStatus = packetTestRunning
+                        ? (message.arg2 < 0 ? getString(R.string.loracar_packet_test_waiting)
+                                : getString(R.string.loracar_packet_test_running, message.arg2))
+                        : getString(packetCounts.getInt("received") > 0
+                                ? R.string.loracar_packet_test_done : R.string.loracar_packet_test_no_rx);
+                packetTestResult.setText(testStatus + "\n" + getString(R.string.loracar_packet_test_counts,
+                        packetCounts.getInt("sent"), packetCounts.getInt("received"),
+                        packetCounts.getInt("missing"), packetCounts.getInt("duplicates"),
+                        packetCounts.getInt("outOfOrder")));
+                packetTestResult.setVisibility(View.VISIBLE);
                 updateCallState();
                 break;
             case EV_CHANNEL_METRICS:
@@ -189,6 +222,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         seedString(prefs, editor, PreferenceKeys.KISS_EXTENSIONS_RADIO_SYNC, "12");
         seedBoolean(prefs, editor, PreferenceKeys.KISS_EXTENSIONS_RADIO_CRC, true);
         seedBoolean(prefs, editor, PreferenceKeys.APP_NO_CPU_SLEEP, true);
+        seedBoolean(prefs, editor, PreferenceKeys.APP_PTT_MODE, true);
         editor.apply();
     }
 
@@ -232,7 +266,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
             service.stopRunning();
             return;
         }
-        if (!CallKeyStore.hasKey(this)) {
+        if (isEncryptionEnabled() && !CallKeyStore.hasKey(this)) {
             showKeyDialog();
             return;
         }
@@ -289,6 +323,10 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         ready = false;
         starting = false;
         callState = CallLink.State.IDLE;
+        activeCodec = CallLink.VoiceCodec.HIGH;
+        activeBwKhz = 125;
+        pttTestTransmitting = false;
+        packetTestRunning = false;
         stopping = false;
         if (bound) {
             unbindService(this);
@@ -316,6 +354,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
 
     @Override
     protected void onDestroy() {
+        stopTestTts();
         handler.removeCallbacksAndMessages(null);
         if (bound) unbindService(this);
         super.onDestroy();
@@ -373,12 +412,25 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         settingsButton.setText(R.string.loracar_settings);
         settingsButton.setOnClickListener(view -> showLinkSettingsDialog());
         add(connection, settingsButton, 4, dp(48));
+        encryptionStatus = label(getString(R.string.loracar_encryption_off), 14, ADVISE, true);
+        add(connection, encryptionStatus, 4, -2);
         testButton = new Button(this);
         testButton.setAllCaps(false);
         testButton.setTextColor(TEXT);
         testButton.setBackgroundTintList(ColorStateList.valueOf(SURFACE));
         testButton.setOnClickListener(view -> showTestAudioDialog());
         add(connection, testButton, 4, dp(48));
+        packetTestButton = new Button(this);
+        packetTestButton.setAllCaps(false);
+        packetTestButton.setTextColor(TEXT);
+        packetTestButton.setBackgroundTintList(ColorStateList.valueOf(SURFACE));
+        packetTestButton.setOnClickListener(view -> {
+            if (service != null && ready) service.togglePacketTest();
+        });
+        add(connection, packetTestButton, 4, dp(48));
+        packetTestResult = label("", 14, TEXT, false);
+        packetTestResult.setVisibility(View.GONE);
+        add(connection, packetTestResult, 6, -2);
 
         View space = new View(this);
         page.addView(space, new LinearLayout.LayoutParams(1, dp(20), 1f));
@@ -388,9 +440,56 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         call.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         call.setGravity(Gravity.CENTER);
         call.setOnClickListener(view -> {
-            if (service != null && ready) service.toggleVoiceChannel();
+            if (service != null && ready && !callState.isPtt()) service.toggleVoiceChannel();
+        });
+        call.setOnTouchListener((view, event) -> {
+            if (!callState.isPtt() || service == null || !ready || stopping || packetTestRunning) {
+                return false;
+            }
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                if (!pttTestTransmitting) {
+                    view.setPressed(true);
+                    service.setPttTalking(true);
+                }
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (!pttTestTransmitting) {
+                    view.setPressed(false);
+                    service.setPttTalking(false);
+                }
+                return true;
+            }
+            return false;
         });
         add(page, call, 0, dp(112));
+        pttTestButton = new Button(this);
+        pttTestButton.setAllCaps(false);
+        pttTestButton.setTextColor(TEXT);
+        pttTestButton.setBackgroundTintList(ColorStateList.valueOf(SURFACE));
+        pttTestButton.setVisibility(View.GONE);
+        pttTestButton.setOnClickListener(view -> {
+            if (service != null && ready && callState.isPtt()) {
+                pttTestTransmitting = !pttTestTransmitting;
+                service.setPttTalking(pttTestTransmitting);
+                updateControls();
+            }
+        });
+        add(page, pttTestButton, 8, dp(48));
+        leaveButton = new Button(this);
+        leaveButton.setAllCaps(false);
+        leaveButton.setTextColor(TEXT);
+        leaveButton.setText(R.string.loracar_channel_leave);
+        leaveButton.setBackgroundTintList(ColorStateList.valueOf(SURFACE));
+        leaveButton.setVisibility(View.GONE);
+        leaveButton.setOnClickListener(view -> {
+            if (service != null && ready) {
+                pttTestTransmitting = false;
+                service.toggleVoiceChannel();
+            }
+        });
+        add(page, leaveButton, 6, dp(48));
         signal = label(radioSummary(), 14, MUTED, false);
         signal.setGravity(Gravity.CENTER);
         add(page, signal, 22, -2);
@@ -408,25 +507,91 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
 
     private void updateCallState() {
         if (!ready) return;
-        int label = R.string.loracar_ready;
         int color = RECEIVE;
+        String text;
         switch (callState) {
-            case WAITING: label = R.string.loracar_channel_waiting; color = ADVISE; break;
-            case ACTIVE: label = R.string.loracar_channel_active; break;
-            case ACTIVE_LOW: label = R.string.loracar_channel_active_low; break;
-            default: break;
+            case WAITING:
+                text = getString(R.string.loracar_channel_waiting);
+                color = ADVISE;
+                break;
+            case ACTIVE:
+                text = getString(R.string.loracar_channel_active_bw, 1300, activeBwKhz);
+                break;
+            case ACTIVE_LOW:
+                text = getString(R.string.loracar_channel_active_bw, 450, activeBwKhz);
+                break;
+            case ACTIVE_MEDIUM:
+                text = getString(R.string.loracar_channel_active_bw, 700, activeBwKhz);
+                break;
+            case PTT_READY:
+                text = getString(R.string.loracar_ptt_ready_mode, activeCodecLabel());
+                break;
+            case PTT_TALKING:
+                text = getString(R.string.loracar_ptt_talking_mode, activeCodecLabel());
+                color = ADVISE;
+                break;
+            case PTT_RECEIVING:
+                text = getString(R.string.loracar_ptt_receiving_mode, activeCodecLabel());
+                break;
+            default:
+                pttTestTransmitting = false;
+                text = getString(R.string.loracar_ready);
+                break;
         }
-        showState(getString(label), color);
+        showState(text, color);
         updateControls();
+    }
+
+    private String activeCodecLabel() {
+        if (activeCodec == CallLink.VoiceCodec.OPUS_HQ) {
+            return getString(R.string.loracar_codec_opus_hq);
+        }
+        if (activeCodec == CallLink.VoiceCodec.OPUS) {
+            return getString(R.string.loracar_codec_opus, activeBwKhz);
+        }
+        int bitrate = activeCodec == CallLink.VoiceCodec.NORMAL ? 1300 : 3200;
+        return getString(R.string.loracar_codec_ptt, bitrate, activeBwKhz);
+    }
+
+    private int pttBitrate() {
+        String sf = PreferenceManager.getDefaultSharedPreferences(this)
+                .getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_SF, "7");
+        return "8".equals(sf) ? 1300 : 3200;
     }
 
     private void updateControls() {
         boolean inChannel = callState != CallLink.State.IDLE;
-        call.setEnabled(ready && !stopping);
-        call.setText(inChannel ? R.string.loracar_channel_leave : R.string.loracar_channel_join);
-        call.setTextColor(ready ? BACKGROUND : MUTED);
-        call.setBackground(paint(ready ? (inChannel ? ADVISE : RECEIVE) : SURFACE, LINE, 26));
-        channelMetrics.setVisibility(ready && callState.isActive() ? View.VISIBLE : View.GONE);
+        boolean pttActive = callState.isPtt();
+        if (!pttActive) pttTestTransmitting = false;
+        call.setEnabled(ready && !stopping && !packetTestRunning);
+        packetTestButton.setVisibility(ready ? View.VISIBLE : View.GONE);
+        packetTestButton.setEnabled(!stopping && (!inChannel || packetTestRunning));
+        packetTestButton.setText(packetTestRunning ? R.string.loracar_packet_test_stop : R.string.loracar_packet_test);
+        if (pttActive) {
+            int buttonColor = callState == CallLink.State.PTT_TALKING
+                    ? ADVISE
+                    : (callState == CallLink.State.PTT_RECEIVING ? RECEIVE : LINE);
+            int textColor = callState == CallLink.State.PTT_READY ? TEXT : BACKGROUND;
+            call.setText(callState == CallLink.State.PTT_TALKING
+                    ? R.string.loracar_release
+                    : (callState == CallLink.State.PTT_RECEIVING
+                            ? R.string.loracar_receiving : R.string.loracar_ptt_hint));
+            call.setTextColor(textColor);
+            call.setBackground(paint(buttonColor, LINE, 26));
+        } else {
+            call.setText(inChannel ? R.string.loracar_channel_leave : R.string.loracar_channel_join);
+            call.setTextColor(ready ? BACKGROUND : MUTED);
+            call.setBackground(paint(ready ? (inChannel ? ADVISE : RECEIVE) : SURFACE, LINE, 26));
+        }
+        pttTestButton.setVisibility(ready && pttActive && TestAudioSource.hasAudio() ? View.VISIBLE : View.GONE);
+        pttTestButton.setEnabled(!stopping);
+        pttTestButton.setText(pttTestTransmitting ? R.string.loracar_ptt_test_stop : R.string.loracar_ptt_test_start);
+        leaveButton.setVisibility(ready && pttActive ? View.VISIBLE : View.GONE);
+        leaveButton.setEnabled(!stopping);
+        channelMetrics.setVisibility(ready && callState.isActive() && !packetTestRunning ? View.VISIBLE : View.GONE);
+        boolean encrypted = isEncryptionEnabled();
+        encryptionStatus.setVisibility(encrypted ? View.GONE : View.VISIBLE);
+        keyButton.setVisibility(encrypted ? View.VISIBLE : View.GONE);
         keyButton.setEnabled(!starting && service == null && !AppService.isRunning);
         keyButton.setText(CallKeyStore.hasKey(this) ? R.string.loracar_key_ready : R.string.loracar_key_title);
         settingsButton.setEnabled(!starting && !stopping && !inChannel
@@ -520,12 +685,32 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
                 "433920000"), 433920000L);
         int sf = (int)parseLong(prefs.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_SF, "7"), 7);
         int power = (int)parseLong(prefs.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_POWER, "17"), 17);
+        boolean ptt = prefs.getBoolean(PreferenceKeys.APP_PTT_MODE, true);
+        String bwMode = prefs.getString(PreferenceKeys.APP_BW_MODE, "auto");
+        int modeRes;
+        if (!ptt) {
+            modeRes = R.string.loracar_mode_duplex;
+        } else if ("500000".equals(bwMode)) {
+            modeRes = R.string.loracar_mode_ptt_500;
+        } else if ("250000".equals(bwMode) && sf != 8) {
+            modeRes = R.string.loracar_mode_ptt_250;
+        } else if (!"125000".equals(bwMode)) {
+            modeRes = R.string.loracar_mode_ptt_auto;
+        } else {
+            modeRes = sf == 8 ? R.string.loracar_mode_ptt_sf8 : R.string.loracar_mode_ptt_sf7;
+        }
+        String mode = getString(modeRes);
         return getString(R.string.loracar_config_summary,
-                String.format(Locale.getDefault(), "%.3f", frequency / 1_000_000.0), sf, power);
+                String.format(Locale.getDefault(), "%.3f", frequency / 1_000_000.0), sf, power, mode);
     }
 
     private void updateSettingsSummary() {
         if (signal != null) signal.setText(radioSummary());
+    }
+
+    private boolean isEncryptionEnabled() {
+        return PreferenceManager.getDefaultSharedPreferences(this)
+                .getBoolean(PreferenceKeys.APP_CHANNEL_ENCRYPTION, true);
     }
 
     private void showLinkSettingsDialog() {
@@ -538,6 +723,20 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         scroll.addView(body);
 
         body.addView(label(getString(R.string.loracar_settings_help), 14, MUTED, false));
+
+        SwitchCompat ptt = new SwitchCompat(this);
+        ptt.setText(R.string.loracar_ptt_mode);
+        ptt.setTextColor(TEXT);
+        ptt.setChecked(prefs.getBoolean(PreferenceKeys.APP_PTT_MODE, true));
+        add(body, ptt, 12, dp(48));
+        body.addView(label(getString(R.string.loracar_ptt_mode_help), 13, MUTED, false));
+
+        SwitchCompat encryption = new SwitchCompat(this);
+        encryption.setText(R.string.loracar_encryption);
+        encryption.setTextColor(TEXT);
+        encryption.setChecked(isEncryptionEnabled());
+        add(body, encryption, 12, dp(48));
+        body.addView(label(getString(R.string.loracar_encryption_help), 13, MUTED, false));
 
         TextView frequencyLabel = label(getString(R.string.loracar_settings_frequency), 14, TEXT, true);
         add(body, frequencyLabel, 16, -2);
@@ -556,6 +755,19 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         Spinner sf = spinner(sfEntries,
                 indexOf(sfValues, prefs.getString(PreferenceKeys.KISS_EXTENSIONS_RADIO_SF, "7"), 0));
         body.addView(sf);
+
+        TextView bwLabel = label(getString(R.string.loracar_settings_bw), 14, TEXT, true);
+        add(body, bwLabel, 16, -2);
+        String[] bwEntries = {
+                getString(R.string.loracar_bw_auto),
+                getString(R.string.loracar_bw_500),
+                getString(R.string.loracar_bw_250),
+                getString(R.string.loracar_bw_125)
+        };
+        String[] bwValues = {"auto", "500000", "250000", "125000"};
+        Spinner bw = spinner(bwEntries,
+                indexOf(bwValues, prefs.getString(PreferenceKeys.APP_BW_MODE, "auto"), 0));
+        body.addView(bw);
 
         TextView powerLabel = label(getString(R.string.loracar_settings_power), 14, TEXT, true);
         add(body, powerLabel, 16, -2);
@@ -608,12 +820,18 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
                         frequency.setError(getString(R.string.loracar_settings_invalid_frequency));
                         return;
                     }
+                    String selectedBw = bwValues[bw.getSelectedItemPosition()];
                     prefs.edit()
+                            .putBoolean(PreferenceKeys.APP_PTT_MODE, ptt.isChecked())
+                            .putBoolean(PreferenceKeys.APP_CHANNEL_ENCRYPTION, encryption.isChecked())
+                            .putString(PreferenceKeys.APP_BW_MODE, selectedBw)
                             .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_FREQUENCY, Long.toString(hz))
                             .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_FREQUENCY_TX, Long.toString(hz))
                             .putBoolean(PreferenceKeys.KISS_EXTENSIONS_RADIO_SPLIT_FREQ, false)
                             .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_MOD, "0")
-                            .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_BANDWIDTH, "125000")
+                            .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_BANDWIDTH,
+                                    "500000".equals(selectedBw) ? "500000"
+                                            : ("250000".equals(selectedBw) ? "250000" : "125000"))
                             .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_POWER,
                                     powerValues[power.getSelectedItemPosition()])
                             .putString(PreferenceKeys.KISS_EXTENSIONS_RADIO_SF,
@@ -627,6 +845,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
                                     destinationValues[destination.getSelectedItemPosition()])
                             .apply();
                     updateSettingsSummary();
+                    updateControls();
                     dialog.dismiss();
                     Toast.makeText(this, R.string.loracar_settings_saved, Toast.LENGTH_SHORT).show();
                 }));
@@ -665,7 +884,7 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
                         : getString(R.string.loracar_test_audio_help))
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.loracar_test_audio_choose,
-                        (dialog, which) -> loadTestMusic());
+                        (dialog, which) -> loadTestVoice());
         if (TestAudioSource.hasAudio()) {
             builder.setNeutralButton(R.string.loracar_test_audio_disable, (dialog, which) -> {
                 TestAudioSource.clear();
@@ -675,16 +894,58 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
         builder.show();
     }
 
-    private void loadTestMusic() {
+    private void loadTestVoice() {
         Toast.makeText(this, R.string.loracar_test_audio_loading, Toast.LENGTH_SHORT).show();
+        stopTestTts();
+        testTts = new TextToSpeech(this, status -> {
+            if (status != TextToSpeech.SUCCESS || testTts == null) {
+                runOnUiThread(() -> Toast.makeText(this, R.string.loracar_test_audio_failed,
+                        Toast.LENGTH_LONG).show());
+                stopTestTts();
+                return;
+            }
+            int available = testTts.setLanguage(new Locale("ru", "RU"));
+            if (available == TextToSpeech.LANG_MISSING_DATA
+                    || available == TextToSpeech.LANG_NOT_SUPPORTED) {
+                runOnUiThread(() -> Toast.makeText(this, R.string.loracar_test_audio_no_voice,
+                        Toast.LENGTH_LONG).show());
+                stopTestTts();
+                return;
+            }
+            File output = new File(getCacheDir(), "loracar_test_voice.wav");
+            if (output.exists() && !output.delete()) {
+                runOnUiThread(() -> Toast.makeText(this, R.string.loracar_test_audio_failed,
+                        Toast.LENGTH_LONG).show());
+                stopTestTts();
+                return;
+            }
+            testTts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                @Override public void onStart(String utteranceId) {}
+
+                @Override public void onDone(String utteranceId) {
+                    decodeTestVoice(output);
+                }
+
+                @Override public void onError(String utteranceId) {
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                            R.string.loracar_test_audio_failed, Toast.LENGTH_LONG).show());
+                    stopTestTts();
+                }
+            });
+            int result = testTts.synthesizeToFile(getString(R.string.loracar_test_audio_phrase),
+                    new Bundle(), output, "loracar-test-voice");
+            if (result != TextToSpeech.SUCCESS) {
+                runOnUiThread(() -> Toast.makeText(this, R.string.loracar_test_audio_failed,
+                        Toast.LENGTH_LONG).show());
+                stopTestTts();
+            }
+        });
+    }
+
+    private void decodeTestVoice(File source) {
         new Thread(() -> {
-            File cached = new File(getCacheDir(), "test-music.mp3");
-            try (InputStream input = getAssets().open("test-music.mp3");
-                 FileOutputStream output = new FileOutputStream(cached)) {
-                byte[] buffer = new byte[16 * 1024];
-                int count;
-                while ((count = input.read(buffer)) > 0) output.write(buffer, 0, count);
-                short[] pcm = AudioFileDecoder.decode(getApplicationContext(), Uri.fromFile(cached));
+            try {
+                short[] pcm = AudioFileDecoder.decode(getApplicationContext(), Uri.fromFile(source));
                 if (pcm.length < 320) throw new IOException("Audio is too short");
                 TestAudioSource.set(pcm, getString(R.string.loracar_test_audio_name));
                 int seconds = Math.max(1, pcm.length / 8000);
@@ -697,9 +958,19 @@ public class MainActivity extends AppCompatActivity implements ServiceConnection
                 runOnUiThread(() -> Toast.makeText(this,
                         R.string.loracar_test_audio_failed, Toast.LENGTH_LONG).show());
             } finally {
-                if (cached.exists()) cached.delete();
+                if (source.exists()) source.delete();
+                stopTestTts();
             }
-        }, "loracar-test-music").start();
+        }, "loracar-test-voice").start();
+    }
+
+    private void stopTestTts() {
+        TextToSpeech current = testTts;
+        testTts = null;
+        if (current != null) {
+            current.stop();
+            current.shutdown();
+        }
     }
 
     private void setDeviceName(String value) {

@@ -79,6 +79,9 @@ public final class PreferenceKeys {
     public static String APP_TURN_SCREEN_ON = "app_turn_screen_on";
     public static String APP_NOTIFICATIONS_VOICE = "app_notifications_voice";
     public static String APP_NO_CPU_SLEEP = "app_no_cpu_sleep";
+    public static final String APP_CHANNEL_ENCRYPTION = "app_channel_encryption";
+    public static final String APP_PTT_MODE = "app_ptt_mode";
+    public static final String APP_BW_MODE = "app_bw_mode";
     public static String APP_AUDIO_SOURCE = "app_audio_source";
     public static String APP_AUDIO_DESTINATION = "app_audio_destination";
 

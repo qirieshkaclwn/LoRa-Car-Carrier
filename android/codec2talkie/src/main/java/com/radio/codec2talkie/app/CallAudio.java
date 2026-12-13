@@ -5,10 +5,14 @@ import android.media.AudioDeviceInfo;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.AutomaticGainControl;
+import android.media.audiofx.NoiseSuppressor;
+import android.os.Build;
 import android.os.SystemClock;
 import android.util.Log;
 
 import com.radio.codec2talkie.tools.Dsp;
+import com.radio.opus.Opus;
 import com.ustadmobile.codec2.Codec2;
 
 import java.util.ArrayDeque;
@@ -16,35 +20,72 @@ import java.util.Arrays;
 
 final class CallAudio {
     private static final String TAG = "LoRaCallAudio";
-    private static final int QUEUE_FRAMES = 52;
-    private static final int PLAYBACK_PRIME_MS = 650;
-    private static final int FRAMES_PER_PACKET = 13;
+    private static final int QUEUE_BLOCKS = 104;
+    private static final int DUPLEX_PRIME_MS = 700;
+    private static final int PTT_PRIME_MS = 380;
+    private static final int FRAMES_PER_PACKET = 18;
+    private static final int OPUS_FRAME_SAMPLES = 480;
+    private static final int OPUS_BLOCKS_PER_FRAME = OPUS_FRAME_SAMPLES / 160;
+    private static final int OPUS_MAX_FRAMES = 4;
+    private static final int OPUS_HQ_MAX_FRAMES = 2;
+    private static final int OPUS_MAX_VOICE = 236;
+    private static final int OPUS_BITRATE = 5500;
+    private static final int OPUS_HQ_BITRATE = 11000;
     private static final int LOW_FRAME_BITS = 18;
-    private static final int LOW_FRAME_BYTES = 3;
+    private static final int MEDIUM_FRAME_BITS = 28;
     private static final int RECORDER_SAMPLE_RATE = 16000;
     private static final int VOICE_SAMPLE_RATE = 8000;
-    private static final int AUDIO_LOW_CUTOFF_HZ = 300;
-    private static final int AUDIO_HIGH_CUTOFF_HZ = 3400;
+    private static final int BLOCK_SAMPLES = 160;
+    private static final int AUDIO_LOW_CUTOFF_HZ = 120;
+    private static final int AUDIO_HIGH_CUTOFF_HZ = 3200;
+    private static final float[] PLC_DECAY = {0.65f, 0.40f, 0.20f};
+
     private final AudioRecord microphone;
     private final AudioTrack speaker;
+    private final long txOpusHq = Opus.create(VOICE_SAMPLE_RATE, 1, Opus.OPUS_APPLICATION_VOIP, OPUS_HQ_BITRATE, 8);
+    private final long rxOpusHq = Opus.create(VOICE_SAMPLE_RATE, 1, Opus.OPUS_APPLICATION_VOIP, OPUS_HQ_BITRATE, 8);
+    private final long txOpus = Opus.create(VOICE_SAMPLE_RATE, 1, Opus.OPUS_APPLICATION_VOIP, OPUS_BITRATE, 8);
+    private final long rxOpus = Opus.create(VOICE_SAMPLE_RATE, 1, Opus.OPUS_APPLICATION_VOIP, OPUS_BITRATE, 8);
+    private final long txHigh = Codec2.create(Codec2.CODEC2_MODE_3200);
+    private final long rxHigh = Codec2.create(Codec2.CODEC2_MODE_3200);
     private final long tx = Codec2.create(Codec2.CODEC2_MODE_1300);
     private final long rx = Codec2.create(Codec2.CODEC2_MODE_1300);
+    private final long txMedium = Codec2.create(Codec2.CODEC2_MODE_700C);
+    private final long rxMedium = Codec2.create(Codec2.CODEC2_MODE_700C);
     private final long txLow = Codec2.create(Codec2.CODEC2_MODE_450);
     private final long rxLow = Codec2.create(Codec2.CODEC2_MODE_450);
+    private final int frameSizeHigh = Codec2.getBitsSize(txHigh);
     private final int frameSize = Codec2.getBitsSize(tx);
-    private final short[] input = new short[Codec2.getSamplesPerFrame(tx) * 2];
-    private final short[] pcm = new short[Codec2.getSamplesPerFrame(tx)];
+    private final short[] input = new short[BLOCK_SAMPLES * 2];
     private final short[] filtered = new short[input.length];
+    private final short[] blockPcm = new short[BLOCK_SAMPLES];
+    private final short[] pairPcm = new short[BLOCK_SAMPLES * 2];
+    private final short[] opusPcm = new short[OPUS_FRAME_SAMPLES];
+    private final byte[] opusScratch = new byte[160];
+    private final short[] lastDecodedBlock = new short[BLOCK_SAMPLES];
+    private final short[] concealment = new short[BLOCK_SAMPLES];
     private final Dsp dsp = new Dsp(RECORDER_SAMPLE_RATE,
             AUDIO_LOW_CUTOFF_HZ, AUDIO_HIGH_CUTOFF_HZ);
+    private final char[] encodedHigh = new char[frameSizeHigh];
     private final char[] encoded = new char[frameSize];
-    private final char[] encodedLow = new char[LOW_FRAME_BYTES];
+    private final char[] encodedLow = new char[3];
+    private final char[] encodedMedium = new char[4];
     private final ArrayDeque<short[]> captured = new ArrayDeque<>();
     private final ArrayDeque<short[]> playback = new ArrayDeque<>();
     private int inputSize;
     private int outputOffset;
     private boolean active;
+    private boolean pttMode;
+    private boolean transmitAllowed = true;
+    private long lastRxOpusHandle;
+    private int opusConcealCount;
     private long playbackNotBefore;
+    private boolean playbackPrimed;
+    private int concealmentOffset;
+    private int concealStep;
+    private int concealedFrames;
+    private int underrunsAtStart;
+    private short lastOutputSample;
     private short[] testPcm;
     private boolean testMode;
     private long testStartedAt;
@@ -56,28 +97,73 @@ final class CallAudio {
     private int inputPeak;
     private int outputPeak;
     private AcousticEchoCanceler echoCanceler;
+    private NoiseSuppressor noiseSuppressor;
+    private AutomaticGainControl gainControl;
 
     CallAudio(AudioRecord microphone, AudioTrack speaker) {
         this.microphone = microphone;
         this.speaker = speaker;
     }
 
+    void setPttMode(boolean enabled) {
+        pttMode = enabled;
+        transmitAllowed = !enabled;
+    }
+
+    void setTransmitAllowed(boolean allowed) {
+        if (pttMode && allowed != transmitAllowed) {
+            transmitAllowed = allowed;
+            if (allowed) {
+                captured.clear();
+                inputSize = 0;
+                testStartedAt = 0;
+                testProducedSamples = 0;
+                playback.clear();
+                outputOffset = 0;
+                playbackNotBefore = 0;
+                playbackPrimed = false;
+                concealmentOffset = 0;
+                concealStep = PLC_DECAY.length;
+            }
+        }
+    }
+
     void setTestAudio(short[] samples) {
         testPcm = samples == null ? null : samples.clone();
-        testMode = testPcm != null && testPcm.length >= pcm.length;
+        testMode = testPcm != null && testPcm.length >= BLOCK_SAMPLES * 2;
         if (!testMode) testPcm = null;
     }
 
     void start() {
         if (active) return;
-        if (!testMode && AcousticEchoCanceler.isAvailable()) {
-            echoCanceler = AcousticEchoCanceler.create(microphone.getAudioSessionId());
-            if (echoCanceler != null) echoCanceler.setEnabled(true);
+        if (!testMode) {
+            int sessionId = microphone.getAudioSessionId();
+            if (AcousticEchoCanceler.isAvailable()) {
+                echoCanceler = AcousticEchoCanceler.create(sessionId);
+                if (echoCanceler != null) echoCanceler.setEnabled(true);
+            }
+            if (NoiseSuppressor.isAvailable()) {
+                noiseSuppressor = NoiseSuppressor.create(sessionId);
+                if (noiseSuppressor != null) noiseSuppressor.setEnabled(true);
+            }
+            if (AutomaticGainControl.isAvailable()) {
+                gainControl = AutomaticGainControl.create(sessionId);
+                if (gainControl != null) gainControl.setEnabled(true);
+            }
         }
         speaker.play();
         if (!testMode) microphone.startRecording();
+        Log.i(TAG, "Call audio start: testMode=" + testMode + " ptt=" + pttMode
+                + " micRate=" + microphone.getSampleRate()
+                + " spkRate=" + speaker.getSampleRate());
         active = true;
         capturedFrames = decodedFrames = writtenSamples = inputPeak = outputPeak = 0;
+        concealedFrames = 0;
+        lastRxOpusHandle = 0;
+        opusConcealCount = 0;
+        concealStep = PLC_DECAY.length;
+        Arrays.fill(lastDecodedBlock, (short) 0);
+        underrunsAtStart = Build.VERSION.SDK_INT >= 24 ? speaker.getUnderrunCount() : 0;
         testStartedAt = 0;
         testProducedSamples = 0;
         testPosition = 0;
@@ -89,6 +175,8 @@ final class CallAudio {
             Log.i(TAG, "Call audio: capturedFrames=" + capturedFrames + " inputPeak=" + inputPeak
                     + " decodedFrames=" + decodedFrames + " outputPeak=" + outputPeak
                     + " writtenSamples=" + writtenSamples + " playedFrames=" + speaker.getPlaybackHeadPosition()
+                    + " concealedFrames=" + concealedFrames
+                    + " underruns=" + (Build.VERSION.SDK_INT >= 24 ? speaker.getUnderrunCount() - underrunsAtStart : -1)
                     + " outputDeviceType=" + (route == null ? "unavailable" : route.getType()));
             active = false;
         }
@@ -99,48 +187,71 @@ final class CallAudio {
             echoCanceler.release();
             echoCanceler = null;
         }
+        if (noiseSuppressor != null) {
+            noiseSuppressor.release();
+            noiseSuppressor = null;
+        }
+        if (gainControl != null) {
+            gainControl.release();
+            gainControl = null;
+        }
         inputSize = outputOffset = 0;
         playbackNotBefore = 0;
+        playbackPrimed = false;
+        concealmentOffset = 0;
+        concealStep = PLC_DECAY.length;
+        lastOutputSample = 0;
         captured.clear();
         playback.clear();
     }
 
     void tick() {
         if (testMode) {
-            long now = SystemClock.elapsedRealtime();
-            if (testStartedAt == 0) testStartedAt = now;
-            int targetSamples = (int)((now - testStartedAt) * VOICE_SAMPLE_RATE / 1000L);
-            while (testProducedSamples + pcm.length <= targetSamples) {
-                if (testPosition + pcm.length > testPcm.length) testPosition = 0;
-                System.arraycopy(testPcm, testPosition, pcm, 0, pcm.length);
-                testPosition += pcm.length;
-                testProducedSamples += pcm.length;
-                for (short sample : pcm) inputPeak = Math.max(inputPeak, Math.abs(sample));
-                capturedFrames++;
-                if (captured.size() == QUEUE_FRAMES) captured.removeFirst();
-                captured.addLast(pcm.clone());
+            if (!pttMode || transmitAllowed) {
+                long now = SystemClock.elapsedRealtime();
+                if (testStartedAt == 0) testStartedAt = now;
+                int targetSamples = (int)((now - testStartedAt) * VOICE_SAMPLE_RATE / 1000L);
+                while (testProducedSamples + BLOCK_SAMPLES <= targetSamples) {
+                    if (testPosition + BLOCK_SAMPLES > testPcm.length) testPosition = 0;
+                    System.arraycopy(testPcm, testPosition, blockPcm, 0, BLOCK_SAMPLES);
+                    testPosition += BLOCK_SAMPLES;
+                    testProducedSamples += BLOCK_SAMPLES;
+                    for (short sample : blockPcm) inputPeak = Math.max(inputPeak, Math.abs(sample));
+                    capturedFrames++;
+                    if (captured.size() == QUEUE_BLOCKS) captured.removeFirst();
+                    captured.addLast(blockPcm.clone());
+                }
             }
         } else if (microphone.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
             int count = microphone.read(input, inputSize, input.length - inputSize, AudioRecord.READ_NON_BLOCKING);
             if (count > 0) inputSize += count;
             if (inputSize == input.length) {
-                System.arraycopy(input, 0, filtered, 0, input.length);
-                dsp.audioFilterBandpass(filtered, filtered.length);
-                dsp.downSamplePcm(filtered, pcm, RECORDER_SAMPLE_RATE, VOICE_SAMPLE_RATE);
-                for (short sample : pcm) inputPeak = Math.max(inputPeak, Math.abs(sample));
-                capturedFrames++;
-                if (captured.size() == QUEUE_FRAMES) captured.removeFirst();
-                captured.addLast(pcm.clone());
+                if (!pttMode || transmitAllowed) {
+                    System.arraycopy(input, 0, filtered, 0, input.length);
+                    dsp.audioFilterBandpass(filtered, filtered.length);
+                    dsp.downSamplePcm(filtered, blockPcm, RECORDER_SAMPLE_RATE, VOICE_SAMPLE_RATE);
+                    dsp.levelSpeech(blockPcm);
+                    for (short sample : blockPcm) inputPeak = Math.max(inputPeak, Math.abs(sample));
+                    capturedFrames++;
+                    if (captured.size() == QUEUE_BLOCKS) captured.removeFirst();
+                    captured.addLast(blockPcm.clone());
+                }
                 inputSize = 0;
             }
         }
 
-        if (SystemClock.elapsedRealtime() < playbackNotBefore) return;
+        if (pttMode && transmitAllowed) return;
+        if (!playbackPrimed) {
+            if (playbackNotBefore == 0 || SystemClock.elapsedRealtime() < playbackNotBefore) return;
+            playbackPrimed = true;
+        }
+        if (concealmentOffset != 0 && !writeConcealment()) return;
         while (!playback.isEmpty()) {
             short[] block = playback.peekFirst();
             int written = speaker.write(block, outputOffset, block.length - outputOffset,
                     AudioTrack.WRITE_NON_BLOCKING);
             if (written <= 0) break;
+            lastOutputSample = block[outputOffset + written - 1];
             writtenSamples += written;
             outputOffset += written;
             if (outputOffset == block.length) {
@@ -148,63 +259,213 @@ final class CallAudio {
                 outputOffset = 0;
             }
         }
+        // The Java queue can be empty while AudioTrack is still playing. Fill
+        // only a short gap near the playback head with smooth PLC decay.
+        long queuedSamples = writtenSamples - (speaker.getPlaybackHeadPosition() & 0xffffffffL);
+        if (playback.isEmpty() && queuedSamples <= BLOCK_SAMPLES) {
+            if (lastRxOpusHandle != 0 && opusConcealCount < 3) {
+                int samples = Opus.decode(lastRxOpusHandle, null, opusPcm, OPUS_FRAME_SAMPLES);
+                if (samples == OPUS_FRAME_SAMPLES) {
+                    opusConcealCount++;
+                    concealedFrames += OPUS_BLOCKS_PER_FRAME;
+                    for (int k = 0; k < OPUS_BLOCKS_PER_FRAME; k++) {
+                        short[] blk = Arrays.copyOfRange(opusPcm, k * BLOCK_SAMPLES, (k + 1) * BLOCK_SAMPLES);
+                        System.arraycopy(blk, 0, lastDecodedBlock, 0, BLOCK_SAMPLES);
+                        playback.addLast(blk);
+                    }
+                    return;
+                }
+            }
+            if (concealStep < PLC_DECAY.length) {
+                float gain = PLC_DECAY[concealStep++];
+                for (int i = 0; i < concealment.length; i++) {
+                    concealment[i] = (short) Math.round(lastDecodedBlock[i] * gain);
+                }
+            } else {
+                for (int i = 0; i < concealment.length; i++) {
+                    int fade = Math.max(0, 40 - i);
+                    concealment[i] = (short)(lastOutputSample * fade / 40);
+                }
+            }
+            writeConcealment();
+        }
     }
 
-    byte[] takeVoice(boolean low) {
-        int frames = Math.min(captured.size(), FRAMES_PER_PACKET);
-        byte[] result = new byte[low ? (frames * LOW_FRAME_BITS + 7) / 8 : frames * frameSize];
+    private boolean writeConcealment() {
+        int written = speaker.write(concealment, concealmentOffset,
+                concealment.length - concealmentOffset, AudioTrack.WRITE_NON_BLOCKING);
+        if (written <= 0) return false;
+        lastOutputSample = concealment[concealmentOffset + written - 1];
+        writtenSamples += written;
+        concealmentOffset += written;
+        if (concealmentOffset < concealment.length) return false;
+        concealmentOffset = 0;
+        concealedFrames++;
+        return true;
+    }
+
+    byte[] takeVoice(CallLink.VoiceCodec codec) {
+        if (codec == CallLink.VoiceCodec.OPUS_HQ && txOpusHq != 0) {
+            return encodeOpus(txOpusHq, OPUS_HQ_MAX_FRAMES);
+        }
+        if (codec == CallLink.VoiceCodec.OPUS && txOpus != 0) {
+            return encodeOpus(txOpus, OPUS_MAX_FRAMES);
+        }
+        if (codec == CallLink.VoiceCodec.HIGH) {
+            int frames = Math.min(captured.size(), FRAMES_PER_PACKET);
+            byte[] result = new byte[frames * frameSizeHigh];
+            for (int i = 0; i < frames; i++) {
+                short[] frame = captured.removeFirst();
+                Codec2.encode(txHigh, frame, encodedHigh);
+                for (int j = 0; j < frameSizeHigh; j++) result[i * frameSizeHigh + j] = (byte) encodedHigh[j];
+            }
+            return result;
+        }
+        boolean packed = codec != CallLink.VoiceCodec.NORMAL;
+        int bits = codec == CallLink.VoiceCodec.MEDIUM ? MEDIUM_FRAME_BITS : LOW_FRAME_BITS;
+        long encoder = codec == CallLink.VoiceCodec.MEDIUM ? txMedium : txLow;
+        char[] packedFrame = codec == CallLink.VoiceCodec.MEDIUM ? encodedMedium : encodedLow;
+        int frames = Math.min(captured.size() / 2, FRAMES_PER_PACKET);
+        byte[] result = new byte[packed ? (frames * bits + 7) / 8 : frames * frameSize];
         for (int i = 0; i < frames; i++) {
-            short[] frame = captured.removeFirst();
-            if (low) {
-                Codec2.encode(txLow, frame, encodedLow);
-                for (int bit = 0; bit < LOW_FRAME_BITS; bit++) {
-                    int destination = i * LOW_FRAME_BITS + bit;
-                    int value = (encodedLow[bit / 8] >> (7 - bit % 8)) & 1;
+            short[] first = captured.removeFirst();
+            short[] second = captured.removeFirst();
+            System.arraycopy(first, 0, pairPcm, 0, BLOCK_SAMPLES);
+            System.arraycopy(second, 0, pairPcm, BLOCK_SAMPLES, BLOCK_SAMPLES);
+            if (packed) {
+                Codec2.encode(encoder, pairPcm, packedFrame);
+                for (int bit = 0; bit < bits; bit++) {
+                    int destination = i * bits + bit;
+                    int value = (packedFrame[bit / 8] >> (7 - bit % 8)) & 1;
                     result[destination / 8] |= (byte)(value << (7 - destination % 8));
                 }
             } else {
-                Codec2.encode(tx, frame, encoded);
+                Codec2.encode(tx, pairPcm, encoded);
                 for (int j = 0; j < frameSize; j++) result[i * frameSize + j] = (byte) encoded[j];
             }
         }
         return result;
     }
 
-    void play(byte[] voice, boolean low) {
-        if (playback.isEmpty()) {
-            playbackNotBefore = SystemClock.elapsedRealtime() + PLAYBACK_PRIME_MS;
+    void play(byte[] voice, CallLink.VoiceCodec codec) {
+        if (pttMode && transmitAllowed) return;
+        if (codec == CallLink.VoiceCodec.OPUS_HQ && rxOpusHq != 0) {
+            decodeOpus(rxOpusHq, OPUS_HQ_MAX_FRAMES, voice);
+            return;
         }
-        int frames = low ? voice.length * 8 / LOW_FRAME_BITS : voice.length / frameSize;
-        int expected = low ? (frames * LOW_FRAME_BITS + 7) / 8 : frames * frameSize;
-        if (frames > FRAMES_PER_PACKET || voice.length != expected) return;
-        for (int i = 0; i < frames; i++) {
-            if (playback.size() == QUEUE_FRAMES) {
-                playback.removeFirst();
-                outputOffset = 0;
+        if (codec == CallLink.VoiceCodec.OPUS && rxOpus != 0) {
+            decodeOpus(rxOpus, OPUS_MAX_FRAMES, voice);
+            return;
+        }
+        lastRxOpusHandle = 0;
+        if (codec == CallLink.VoiceCodec.HIGH) {
+            int frames = voice.length / frameSizeHigh;
+            if (frames == 0 || frames > FRAMES_PER_PACKET || voice.length != frames * frameSizeHigh) return;
+            primeIfNeeded();
+            for (int i = 0; i < frames; i++) {
+                short[] block = new short[BLOCK_SAMPLES];
+                int start = i * frameSizeHigh;
+                Codec2.decode(rxHigh, block, Arrays.copyOfRange(voice, start, start + frameSizeHigh));
+                enqueueDecodedBlock(block);
             }
-            short[] block = new short[pcm.length];
-            if (low) {
-                byte[] frame = new byte[LOW_FRAME_BYTES];
-                for (int bit = 0; bit < LOW_FRAME_BITS; bit++) {
-                    int source = i * LOW_FRAME_BITS + bit;
+            return;
+        }
+        boolean packed = codec != CallLink.VoiceCodec.NORMAL;
+        int bits = codec == CallLink.VoiceCodec.MEDIUM ? MEDIUM_FRAME_BITS : LOW_FRAME_BITS;
+        long decoder = codec == CallLink.VoiceCodec.MEDIUM ? rxMedium : rxLow;
+        int frames = packed ? voice.length * 8 / bits : voice.length / frameSize;
+        int expected = packed ? (frames * bits + 7) / 8 : frames * frameSize;
+        if (frames == 0 || frames > FRAMES_PER_PACKET || voice.length != expected) return;
+        primeIfNeeded();
+        for (int i = 0; i < frames; i++) {
+            if (packed) {
+                byte[] frame = new byte[(bits + 7) / 8];
+                for (int bit = 0; bit < bits; bit++) {
+                    int source = i * bits + bit;
                     int value = (voice[source / 8] >> (7 - source % 8)) & 1;
                     frame[bit / 8] |= (byte)(value << (7 - bit % 8));
                 }
-                Codec2.decode(rxLow, block, frame);
+                Codec2.decode(decoder, pairPcm, frame);
             } else {
                 int start = i * frameSize;
-                Codec2.decode(rx, block, Arrays.copyOfRange(voice, start, start + frameSize));
+                Codec2.decode(rx, pairPcm, Arrays.copyOfRange(voice, start, start + frameSize));
             }
-            decodedFrames++;
-            for (short sample : block) outputPeak = Math.max(outputPeak, Math.abs(sample));
-            playback.addLast(block);
+            enqueueDecodedBlock(Arrays.copyOfRange(pairPcm, 0, BLOCK_SAMPLES));
+            enqueueDecodedBlock(Arrays.copyOfRange(pairPcm, BLOCK_SAMPLES, BLOCK_SAMPLES * 2));
+        }
+    }
+
+    private void primeIfNeeded() {
+        if (playbackNotBefore == 0) {
+            playbackNotBefore = SystemClock.elapsedRealtime() + (pttMode ? PTT_PRIME_MS : DUPLEX_PRIME_MS);
+        }
+    }
+
+    private void enqueueDecodedBlock(short[] block) {
+        if (playback.size() == QUEUE_BLOCKS) {
+            playback.removeFirst();
+            outputOffset = 0;
+        }
+        decodedFrames++;
+        for (short sample : block) outputPeak = Math.max(outputPeak, Math.abs(sample));
+        System.arraycopy(block, 0, lastDecodedBlock, 0, BLOCK_SAMPLES);
+        concealStep = 0;
+        playback.addLast(block);
+    }
+
+    private byte[] encodeOpus(long handle, int maxFrames) {
+        byte[] packed = new byte[OPUS_MAX_VOICE];
+        int pos = 0;
+        int frames = 0;
+        while (frames < maxFrames && !captured.isEmpty()) {
+            if (frames > 0 && (captured.size() < OPUS_BLOCKS_PER_FRAME || pos + 115 > OPUS_MAX_VOICE)) break;
+            Arrays.fill(opusPcm, (short) 0);
+            for (int k = 0; k < OPUS_BLOCKS_PER_FRAME && !captured.isEmpty(); k++) {
+                System.arraycopy(captured.removeFirst(), 0, opusPcm, k * BLOCK_SAMPLES, BLOCK_SAMPLES);
+            }
+            int len = Opus.encode(handle, opusPcm, OPUS_FRAME_SAMPLES, opusScratch);
+            if (len <= 0 || len > 160 || pos + 1 + len > OPUS_MAX_VOICE) break;
+            packed[pos++] = (byte) len;
+            System.arraycopy(opusScratch, 0, packed, pos, len);
+            pos += len;
+            frames++;
+        }
+        return Arrays.copyOf(packed, pos);
+    }
+
+    private void decodeOpus(long handle, int maxFrames, byte[] voice) {
+        int pos = 0;
+        int decoded = 0;
+        while (pos < voice.length && decoded < maxFrames) {
+            int len = voice[pos++] & 0xff;
+            if (len == 0 || pos + len > voice.length) break;
+            byte[] frame = Arrays.copyOfRange(voice, pos, pos + len);
+            pos += len;
+            int samples = Opus.decode(handle, frame, opusPcm, OPUS_FRAME_SAMPLES);
+            if (samples == OPUS_FRAME_SAMPLES) {
+                primeIfNeeded();
+                lastRxOpusHandle = handle;
+                opusConcealCount = 0;
+                for (int k = 0; k < OPUS_BLOCKS_PER_FRAME; k++) {
+                    enqueueDecodedBlock(Arrays.copyOfRange(opusPcm, k * BLOCK_SAMPLES, (k + 1) * BLOCK_SAMPLES));
+                }
+            }
+            decoded++;
         }
     }
 
     void close() {
         stop();
+        if (txOpusHq != 0) Opus.destroy(txOpusHq);
+        if (rxOpusHq != 0) Opus.destroy(rxOpusHq);
+        if (txOpus != 0) Opus.destroy(txOpus);
+        if (rxOpus != 0) Opus.destroy(rxOpus);
+        Codec2.destroy(txHigh);
+        Codec2.destroy(rxHigh);
         Codec2.destroy(tx);
         Codec2.destroy(rx);
+        Codec2.destroy(txMedium);
+        Codec2.destroy(rxMedium);
         Codec2.destroy(txLow);
         Codec2.destroy(rxLow);
     }

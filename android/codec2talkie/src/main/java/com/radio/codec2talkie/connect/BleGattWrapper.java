@@ -87,7 +87,9 @@ public class BleGattWrapper extends BluetoothGattCallback {
         byte[] chunk = new byte[count];
         outgoing.get(chunk);
         outgoing.compact();
-        tx.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        tx.setWriteType((tx.getProperties() & BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+                ? BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                : BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
         tx.setValue(chunk);
         sending = gatt != null && gatt.writeCharacteristic(tx);
         return sending;
@@ -103,6 +105,7 @@ public class BleGattWrapper extends BluetoothGattCallback {
     public synchronized void onConnectionStateChange(BluetoothGatt link, int status, int state) {
         if (gatt != link) return;
         if (status == BluetoothGatt.GATT_SUCCESS && state == BluetoothProfile.STATE_CONNECTED) {
+            link.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
             if (!link.requestMtu(185)) discover(link);
         } else if (state == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
             fail(BleConnectActivity.BT_GATT_CONNECT_FAILURE);
@@ -135,7 +138,9 @@ public class BleGattWrapper extends BluetoothGattCallback {
         BluetoothGattCharacteristic rx = service.getCharacteristic(RX);
         tx = service.getCharacteristic(TX);
         BluetoothGattDescriptor descriptor = rx == null ? null : rx.getDescriptor(CCCD);
-        if (tx == null || (tx.getProperties() & BluetoothGattCharacteristic.PROPERTY_WRITE) == 0
+        int writable = BluetoothGattCharacteristic.PROPERTY_WRITE
+                | BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE;
+        if (tx == null || (tx.getProperties() & writable) == 0
                 || descriptor == null || !link.setCharacteristicNotification(rx, true)) {
             fail(BleConnectActivity.BT_UNSUPPORTED_CHARACTERISTICS);
             return;

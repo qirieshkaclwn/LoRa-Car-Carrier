@@ -5,6 +5,8 @@
 #include <Preferences.h>
 #include <RadioLib.h>
 #include <SPI.h>
+#include <driver/gpio.h>
+#include <esp_sleep.h>
 
 #include <atomic>
 #include <cerrno>
@@ -22,20 +24,42 @@ constexpr int PinMiso = 7;
 constexpr int PinDio0 = 6;
 constexpr int PinReset = 10;
 
-constexpr uint32_t BandwidthHz = 125000;
+constexpr uint32_t Bw125Hz = 125000;
+constexpr uint32_t Bw250Hz = 250000;
+constexpr uint32_t Bw500Hz = 500000;
 constexpr uint8_t CodingRate = 5;
 constexpr uint8_t SyncWord = 0x12;
 constexpr uint8_t Preamble = 8;
-constexpr uint8_t ProfileVersion = 1;
+constexpr uint8_t ProfileVersion = 2;
+constexpr uint8_t FlagTxEnabled = 0x01;
+constexpr uint8_t FlagBw250 = 0x02;
+constexpr uint8_t FlagBw500 = 0x04;
+constexpr uint8_t FlagBwMask = FlagBw250 | FlagBw500;
 
 struct Profile {
   uint32_t frequencyHz = 433920000;
   int8_t powerDbm = 17;
   uint8_t spreadingFactor = 7;
-  uint8_t txEnabled = 0;
+  uint8_t flags = 0;
   uint8_t version = ProfileVersion;
 };
 static_assert(sizeof(Profile) == 8, "NVS profile layout changed");
+
+bool isTxEnabled(const Profile& p) {
+  return (p.flags & FlagTxEnabled) != 0;
+}
+
+uint8_t bwFlagsOf(uint32_t bwHz) {
+  if (bwHz == Bw500Hz) return FlagBw500;
+  if (bwHz == Bw250Hz) return FlagBw250;
+  return 0;
+}
+
+uint32_t bandwidthHzOf(const Profile& p) {
+  if (p.flags & FlagBw500) return Bw500Hz;
+  if (p.flags & FlagBw250) return Bw250Hz;
+  return Bw125Hz;
+}
 
 constexpr char ServiceUuid[] = "00000001-ba2a-46c9-ae49-01b0961f68bb";
 constexpr char WriteUuid[] = "00000002-ba2a-46c9-ae49-01b0961f68bb";
@@ -44,6 +68,8 @@ constexpr uint16_t AttMtu = 185;
 constexpr uint16_t DefaultAttMtu = 23;
 constexpr size_t BleQueueDepth = 16;
 constexpr uint32_t MaxChunkAgeMs = 300;
+constexpr uint32_t BleIdleSleepMs = 60000;
+constexpr uint32_t ActiveLoopHoldMs = 2000;
 constexpr uint16_t NoConnection = BLE_HS_CONN_HANDLE_NONE;
 
 struct BleChunk {
@@ -61,6 +87,8 @@ Module radioModule(PinNss, PinDio0, PinReset, RADIOLIB_NC, SPI,
 SX1278 radio(&radioModule);
 Preferences preferences;
 Profile profile;
+Profile pendingProfile;
+bool hasPendingProfile = false;
 bool storageReady = false;
 RadioState radioState = RadioState::Offline;
 uint32_t lastRadioAttempt = 0;
@@ -68,6 +96,8 @@ uint32_t txStartedAt = 0;
 uint32_t txTimeoutMs = 0;
 uint32_t txAirtimeUs = 0;
 size_t txSize = 0;
+uint32_t lastActivityAt = 0;
+uint32_t lastTrafficAt = 0;
 
 QueueHandle_t bleInput = nullptr;
 NimBLEServer* bleServer = nullptr;
@@ -192,6 +222,8 @@ bool startBle() {
   NimBLEAdvertisementData scanResponse;
   scanResponse.setName(bleName);
   advertising->enableScanResponse(true);
+  advertising->setMinInterval(240);
+  advertising->setMaxInterval(400);
   return advertising->addServiceUUID(ServiceUuid) &&
          advertising->setScanResponseData(scanResponse) && advertising->start();
 }
@@ -216,7 +248,9 @@ bool notifyFrame(uint32_t session, uint8_t command, const uint8_t* data, size_t 
 }
 
 bool validProfile(const Profile& candidate) {
-  return candidate.version == ProfileVersion && candidate.txEnabled <= 1 &&
+  return candidate.version == ProfileVersion &&
+         (candidate.flags & ~(FlagTxEnabled | FlagBwMask)) == 0 &&
+         (candidate.flags & FlagBwMask) != FlagBwMask &&
          candidate.frequencyHz >= 430000000 && candidate.frequencyHz <= 440000000 &&
          candidate.powerDbm >= 2 && candidate.powerDbm <= 17 &&
          (candidate.spreadingFactor == 7 || candidate.spreadingFactor == 8);
@@ -230,18 +264,32 @@ void loadProfile() {
   }
   if (preferences.getBytesLength("profile") == sizeof(Profile)) {
     Profile stored;
-    if (preferences.getBytes("profile", &stored, sizeof(stored)) == sizeof(stored) &&
-        validProfile(stored)) {
-      profile = stored;
-    } else {
-      Serial.println("NVS INVALID PROFILE; defaults loaded");
+    if (preferences.getBytes("profile", &stored, sizeof(stored)) == sizeof(stored)) {
+      if (stored.version == 1 && stored.flags <= 1) {
+        stored.flags = stored.flags ? FlagTxEnabled : 0;
+        stored.version = ProfileVersion;
+      }
+      if (validProfile(stored)) {
+        profile = stored;
+        return;
+      }
     }
+    Serial.println("NVS INVALID PROFILE; defaults loaded");
   }
 }
 
 bool saveProfile(const Profile& candidate) {
-  if (storageReady && preferences.putBytes("profile", &candidate, sizeof(candidate)) ==
-                          sizeof(candidate)) {
+  if (!storageReady) {
+    Serial.println("NVS SAVE ERROR; check STATUS before and after reboot");
+    return false;
+  }
+  Profile stored;
+  if (preferences.getBytesLength("profile") == sizeof(Profile) &&
+      preferences.getBytes("profile", &stored, sizeof(stored)) == sizeof(stored) &&
+      memcmp(&stored, &candidate, sizeof(Profile)) == 0) {
+    return true;
+  }
+  if (preferences.putBytes("profile", &candidate, sizeof(candidate)) == sizeof(candidate)) {
     return true;
   }
   Serial.println("NVS SAVE ERROR; check STATUS before and after reboot");
@@ -263,7 +311,8 @@ bool startReceive() {
 bool configureRadio(const Profile& settings) {
   radioState = RadioState::Offline;
   lastRadioAttempt = millis();
-  int16_t result = radio.begin(settings.frequencyHz / 1000000.0f, BandwidthHz / 1000.0f,
+  const uint32_t bwHz = bandwidthHzOf(settings);
+  int16_t result = radio.begin(settings.frequencyHz / 1000000.0f, bwHz / 1000.0f,
                                settings.spreadingFactor, CodingRate, SyncWord,
                                settings.powerDbm, Preamble);
   if (result == RADIOLIB_ERR_NONE) {
@@ -276,28 +325,41 @@ bool configureRadio(const Profile& settings) {
   if (!startReceive()) {
     return false;
   }
-  Serial.printf("RADIO SX1278 RX READY %lu Hz SF%u power=%d dBm\n",
+  Serial.printf("RADIO SX1278 RX READY %lu Hz SF%u BW%lu power=%d dBm\n",
                 static_cast<unsigned long>(settings.frequencyHz),
-                settings.spreadingFactor, settings.powerDbm);
+                settings.spreadingFactor, static_cast<unsigned long>(bwHz / 1000),
+                settings.powerDbm);
   return true;
 }
 
+uint32_t loraAirtimeUs(size_t bytes, uint8_t spreadingFactor, uint32_t bwHz) {
+  // The supported profiles use an explicit header, CRC and SF7 or SF8 at
+  // 125 or 250 kHz, so the low-data-rate optimization term is zero.
+  const uint32_t numerator = 8 * bytes - 4 * spreadingFactor + 44;
+  const uint32_t denominator = 4 * spreadingFactor;
+  const uint32_t payloadSymbols = 8 + ((numerator + denominator - 1) / denominator) * CodingRate;
+  const uint32_t quarterSymbols = 4 * (Preamble + payloadSymbols) + 17;
+  return static_cast<uint64_t>(quarterSymbols) * (1UL << spreadingFactor) * 250000 / bwHz;
+}
+
 void startTransmit(const uint8_t* data, size_t size) {
-  if (!profile.txEnabled || radioState != RadioState::Receive) {
+  if (!isTxEnabled(profile) || radioState != RadioState::Receive) {
     ++stats.txDisabled;
     return;
   }
-  txAirtimeUs = radio.getTimeOnAir(size);
+  // Derive the timeout from the configured profile. RadioLib's register
+  // reads can return an error as an unsigned airtime when SPI is unstable.
+  txAirtimeUs = loraAirtimeUs(size, profile.spreadingFactor, bandwidthHzOf(profile));
   txTimeoutMs = txAirtimeUs / 500 + 20;
   const int16_t result = radio.startTransmit(data, size);
   if (result != RADIOLIB_ERR_NONE) {
     ++stats.txErrors;
     Serial.printf("RADIO TX START ERROR %d\n", result);
-    radio.finishTransmit();
-    startReceive();
+    configureRadio(profile);
     return;
   }
   txStartedAt = millis();
+  lastTrafficAt = txStartedAt;
   txSize = size;
   radioState = RadioState::Transmit;
 }
@@ -318,14 +380,26 @@ void serviceRadio() {
       return;
     }
     const int16_t result = radio.finishTransmit();
-    startReceive();
     if (done && result == RADIOLIB_ERR_NONE) {
       ++stats.tx;
       Serial.printf("TX #%lu bytes=%u airtime_us=%lu\n", static_cast<unsigned long>(stats.tx),
                     static_cast<unsigned>(txSize), static_cast<unsigned long>(txAirtimeUs));
+      if (hasPendingProfile) {
+        hasPendingProfile = false;
+        if (configureRadio(pendingProfile)) {
+          profile = pendingProfile;
+          status();
+        } else {
+          configureRadio(profile);
+        }
+      } else {
+        startReceive();
+      }
     } else {
       ++stats.txErrors;
+      hasPendingProfile = false;
       Serial.printf("RADIO TX ERROR timeout=%d result=%d\n", !done, result);
+      configureRadio(profile);
     }
     return;
   }
@@ -342,6 +416,7 @@ void serviceRadio() {
     return;
   }
   ++stats.rx;
+  lastTrafficAt = millis();
   const float rssi = radio.getRSSI();
   const float snr = radio.getSNR();
   const uint32_t session = bleSession.load();
@@ -373,7 +448,8 @@ bool applyKissProfile(const uint8_t* data, size_t size) {
   const uint16_t syncWord = kiss::readU16(data + 19);
   const uint8_t crc = data[21];
 
-  if (frequencyRx != frequencyTx || modulation != 0 || bandwidth != BandwidthHz ||
+  if (frequencyRx != frequencyTx || modulation != 0 ||
+      (bandwidth != Bw125Hz && bandwidth != Bw250Hz && bandwidth != Bw500Hz) ||
       codingRate != CodingRate || syncWord != SyncWord || crc != 1) {
     Serial.println("KISS radio profile rejected: unsupported modulation parameters");
     return false;
@@ -384,10 +460,6 @@ bool applyKissProfile(const uint8_t* data, size_t size) {
     Serial.println("KISS radio profile rejected: frequency/power/SF out of range");
     return false;
   }
-  if (radioState == RadioState::Transmit) {
-    Serial.println("KISS radio profile rejected: radio busy");
-    return false;
-  }
 
   Profile candidate = profile;
   candidate.frequencyHz = frequencyRx;
@@ -395,21 +467,33 @@ bool applyKissProfile(const uint8_t* data, size_t size) {
   candidate.spreadingFactor = static_cast<uint8_t>(spreadingFactor);
   // The app controls the radio only while it is connected. Opening the LoRa Car
   // link from the phone is the user action that authorizes RF transmission.
-  candidate.txEnabled = 1;
+  candidate.flags = FlagTxEnabled | bwFlagsOf(bandwidth);
   if (!validProfile(candidate)) {
     Serial.println("KISS radio profile rejected: invalid profile");
     return false;
   }
 
+  if (radioState == RadioState::Transmit) {
+    pendingProfile = candidate;
+    hasPendingProfile = true;
+    Serial.println("KISS radio profile queued after TX");
+    return true;
+  }
+
   const bool sameRadio = candidate.frequencyHz == profile.frequencyHz &&
       candidate.powerDbm == profile.powerDbm &&
-      candidate.spreadingFactor == profile.spreadingFactor;
+      candidate.spreadingFactor == profile.spreadingFactor &&
+      bandwidthHzOf(candidate) == bandwidthHzOf(profile);
+  const bool persist = !isTxEnabled(profile) ||
+      candidate.frequencyHz != profile.frequencyHz ||
+      candidate.powerDbm != profile.powerDbm ||
+      candidate.spreadingFactor != profile.spreadingFactor;
   if (!sameRadio && !configureRadio(candidate)) {
     Serial.println("KISS radio profile apply failed; previous profile restored");
     configureRadio(profile);
     return false;
   }
-  if (!saveProfile(candidate)) {
+  if (persist && !saveProfile(candidate)) {
     Serial.println("KISS radio profile save failed; previous profile restored");
     if (!sameRadio) configureRadio(profile);
     return false;
@@ -486,9 +570,10 @@ void status() {
   Serial.printf("BLE %s advertising=%s connected=%s\n", bleName,
                 bleStarted && handleOf(bleSession.load()) == NoConnection ? "yes" : "no",
                 handleOf(bleSession.load()) == NoConnection ? "no" : "yes");
-  Serial.printf("PROFILE %lu Hz %d dBm SF%u BW125 CR4/5 sync=0x12 CRC=on TX=%s radio=%s\n",
+  Serial.printf("PROFILE %lu Hz %d dBm SF%u BW%lu CR4/5 sync=0x12 CRC=on TX=%s radio=%s\n",
                 static_cast<unsigned long>(profile.frequencyHz), profile.powerDbm,
-                profile.spreadingFactor, profile.txEnabled ? "enabled" : "disabled",
+                profile.spreadingFactor, static_cast<unsigned long>(bandwidthHzOf(profile) / 1000),
+                isTxEnabled(profile) ? "enabled" : "disabled",
                 radioState == RadioState::Receive ? "RX" :
                     radioState == RadioState::Transmit ? "TX" : "offline");
   Serial.printf("COUNTERS tx=%lu tx_error=%lu tx_skipped=%lu rx=%lu rx_error=%lu "
@@ -511,10 +596,12 @@ bool readNumber(char* token, long& number) {
 }
 
 void printHelp() {
-  Serial.println("STATUS | PROFILE <freq_hz> <power_dbm> <7|8> | TX ENABLE | TX DISABLE");
+  Serial.println("STATUS | PROFILE <freq_hz> <power_dbm> <7|8> [125|250|500] | TX ENABLE | TX DISABLE");
 }
 
 void runCommand(char* line) {
+  lastActivityAt = millis();
+  lastTrafficAt = lastActivityAt;
   char* context;
   const char* command = strtok_r(line, " \t", &context);
   if (!command) {
@@ -532,7 +619,8 @@ void runCommand(char* line) {
       return;
     }
     if (strcmp(action, "DISABLE") == 0) {
-      profile.txEnabled = 0;
+      profile.flags &= ~FlagTxEnabled;
+      hasPendingProfile = false;
       if (radioState == RadioState::Transmit) {
         radio.finishTransmit();
         startReceive();
@@ -541,7 +629,7 @@ void runCommand(char* line) {
       clearInput();
       status();
     } else if (strcmp(action, "ENABLE") == 0 && radioState == RadioState::Receive) {
-      candidate.txEnabled = 1;
+      candidate.flags |= FlagTxEnabled;
       if (saveProfile(candidate)) {
         clearInput();
         profile = candidate;
@@ -558,12 +646,22 @@ void runCommand(char* line) {
     return;
   }
   long frequency, power, spreadingFactor;
+  long bwKhz = 125;
   if (!readNumber(strtok_r(nullptr, " \t", &context), frequency) ||
       !readNumber(strtok_r(nullptr, " \t", &context), power) ||
-      !readNumber(strtok_r(nullptr, " \t", &context), spreadingFactor) ||
-      strtok_r(nullptr, " \t", &context) || frequency < 430000000 || frequency > 440000000 ||
-      power < 2 || power > 17 || (spreadingFactor != 7 && spreadingFactor != 8)) {
-    Serial.println("PROFILE expects 430000000..440000000 Hz, 2..17 dBm and SF 7 or 8");
+      !readNumber(strtok_r(nullptr, " \t", &context), spreadingFactor)) {
+    Serial.println("PROFILE expects 430000000..440000000 Hz, 2..17 dBm, SF 7|8 and optional BW 125|250|500");
+    return;
+  }
+  char* bwToken = strtok_r(nullptr, " \t", &context);
+  if (bwToken && !readNumber(bwToken, bwKhz)) {
+    Serial.println("PROFILE expects BW 125, 250 or 500");
+    return;
+  }
+  if (strtok_r(nullptr, " \t", &context) || frequency < 430000000 || frequency > 440000000 ||
+      power < 2 || power > 17 || (spreadingFactor != 7 && spreadingFactor != 8) ||
+      (bwKhz != 125 && bwKhz != 250 && bwKhz != 500)) {
+    Serial.println("PROFILE expects 430000000..440000000 Hz, 2..17 dBm, SF 7|8 and BW 125|250|500");
     return;
   }
   if (radioState == RadioState::Transmit) {
@@ -573,7 +671,7 @@ void runCommand(char* line) {
   candidate.frequencyHz = frequency;
   candidate.powerDbm = power;
   candidate.spreadingFactor = spreadingFactor;
-  candidate.txEnabled = 0;
+  candidate.flags = bwFlagsOf(static_cast<uint32_t>(bwKhz) * 1000U);
   if (configureRadio(candidate) && saveProfile(candidate)) {
     profile = candidate;
     clearInput();
@@ -610,9 +708,42 @@ void serviceUsb() {
   }
 }
 
+void serviceIdleSleep() {
+  if (handleOf(bleSession.load()) != NoConnection) {
+    lastActivityAt = millis();
+    return;
+  }
+  if (radioState == RadioState::Transmit || millis() - lastActivityAt < BleIdleSleepMs) {
+    return;
+  }
+  Serial.println("BLE idle timeout (60s); entering deep sleep until reset");
+  Serial.flush();
+  delay(20);
+  if (bleStarted) {
+    NimBLEDevice::getAdvertising()->stop();
+    NimBLEDevice::deinit(false);
+  }
+  radio.standby();
+  radio.sleep();
+  SPI.end();
+  pinMode(PinNss, OUTPUT);
+  digitalWrite(PinNss, HIGH);
+  pinMode(PinReset, OUTPUT);
+  digitalWrite(PinReset, HIGH);
+  gpio_hold_en(static_cast<gpio_num_t>(PinNss));
+  gpio_hold_en(static_cast<gpio_num_t>(PinReset));
+  gpio_deep_sleep_hold_en();
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_deep_sleep_start();
+}
+
 }  // namespace
 
 void setup() {
+  setCpuFrequencyMhz(80);
+  gpio_hold_dis(static_cast<gpio_num_t>(PinNss));
+  gpio_hold_dis(static_cast<gpio_num_t>(PinReset));
+  gpio_deep_sleep_hold_dis();
   Serial.begin(115200);
   Serial.setTxTimeoutMs(5);
   SPI.begin(PinSck, PinMiso, PinMosi, PinNss);
@@ -622,6 +753,8 @@ void setup() {
   if (!bleStarted) {
     Serial.println("BLE START ERROR");
   }
+  lastActivityAt = millis();
+  lastTrafficAt = lastActivityAt;
   status();
 }
 
@@ -629,5 +762,9 @@ void loop() {
   serviceRadio();
   serviceUsb();
   serviceBle();
-  delay(1);
+  serviceIdleSleep();
+  const bool busy = radioState == RadioState::Transmit ||
+      (bleInput && uxQueueMessagesWaiting(bleInput) > 0) ||
+      (millis() - lastTrafficAt < ActiveLoopHoldMs);
+  delay(busy ? 1 : 6);
 }

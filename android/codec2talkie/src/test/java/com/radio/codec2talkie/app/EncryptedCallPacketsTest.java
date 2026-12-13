@@ -19,6 +19,7 @@ public class EncryptedCallPacketsTest {
 
         byte[] packet = sender.seal(message);
 
+        org.junit.Assert.assertEquals(message.length + 4, packet.length);
         assertArrayEquals(message, receiver.open(packet));
         assertNull(receiver.open(packet));
     }
@@ -43,10 +44,10 @@ public class EncryptedCallPacketsTest {
     public void rejectsOversizedPlaintext() throws Exception {
         EncryptedCallPackets sender = new EncryptedCallPackets(new byte[32]);
         try {
-            sender.seal(new byte[153]);
+            sender.seal(new byte[252]);
             fail("Expected oversized packet to be rejected");
         } catch (IllegalArgumentException expected) {
-            // Expected: 180-byte radio limit minus 12-byte nonce and 16-byte tag.
+            // Expected: 255-byte radio limit minus 4-byte tag.
         }
     }
 }

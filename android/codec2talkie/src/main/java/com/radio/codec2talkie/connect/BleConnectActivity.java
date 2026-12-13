@@ -7,14 +7,12 @@ import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
-import android.bluetooth.le.ScanFilter;
 import android.bluetooth.le.ScanResult;
 import android.bluetooth.le.ScanSettings;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.ParcelUuid;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -27,7 +25,6 @@ import androidx.appcompat.app.AppCompatActivity;
 import com.radio.codec2talkie.R;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 
 @SuppressLint("MissingPermission")
@@ -154,12 +151,12 @@ public class BleConnectActivity extends AppCompatActivity {
         status.setText(R.string.loracar_scanning);
         refresh.setEnabled(false);
         scanning = true;
-        ScanFilter filter = new ScanFilter.Builder()
-                .setServiceUuid(new ParcelUuid(BleGattWrapper.BT_KISS_SERVICE_UUID)).build();
         ScanSettings settings = new ScanSettings.Builder()
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build();
-        scanner.startScan(Collections.singletonList(filter), settings, results);
-        events.postDelayed(finishScan, 6000);
+        // Scan without a UUID filter: some Android vendors drop filtered results
+        // for advertisements that contain the service UUID only in scan response.
+        scanner.startScan(null, settings, results);
+        events.postDelayed(finishScan, 10_000);
     }
 
     private void stopScan() {

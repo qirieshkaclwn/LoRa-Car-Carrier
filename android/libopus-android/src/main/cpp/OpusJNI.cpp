@@ -53,8 +53,8 @@ namespace Java_com_radio_opus_Opus {
 
     static jint destroy(JNIEnv *env, jclass clazz, jlong n) {
         Context *con = getContext(n);
-        free(con->encoder);
-        free(con->decoder);
+        if (con->encoder) opus_encoder_destroy(con->encoder);
+        if (con->decoder) opus_decoder_destroy(con->decoder);
         free(con);
         return 0;
     }
@@ -64,14 +64,13 @@ namespace Java_com_radio_opus_Opus {
         Context *con = getContext(n);
         OpusDecoder *decoder = con->decoder;
 
-        jint inputArraySize = env->GetArrayLength(in);
-
-        jbyte* encodedData = env->GetByteArrayElements(in, 0);
+        jint inputArraySize = in == nullptr ? 0 : env->GetArrayLength(in);
+        jbyte* encodedData = in == nullptr ? nullptr : env->GetByteArrayElements(in, 0);
         jshort* decodedData = env->GetShortArrayElements(out, 0);
 
         int samples = opus_decode(decoder, (const unsigned char *)encodedData, inputArraySize, decodedData, frames, 0);
 
-        env->ReleaseByteArrayElements(in, encodedData, JNI_ABORT);
+        if (encodedData != nullptr) env->ReleaseByteArrayElements(in, encodedData, JNI_ABORT);
         env->ReleaseShortArrayElements(out, decodedData, 0);
 
         return samples;

@@ -32,7 +32,11 @@ public enum AppMessage {
     CMD_RETRY_MESSAGE(26),
     EV_CALL_STATE(27),
     CMD_TOGGLE_VOICE_CHANNEL(28),
-    EV_CHANNEL_METRICS(29);
+    EV_CHANNEL_METRICS(29),
+    CMD_TOGGLE_PACKET_TEST(30),
+    EV_PACKET_TEST(31),
+    CMD_PTT_START(32),
+    CMD_PTT_STOP(33);
 
     private final int _value;
 
