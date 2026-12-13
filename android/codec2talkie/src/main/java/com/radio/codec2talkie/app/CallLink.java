@@ -52,6 +52,7 @@ public final class CallLink {
     interface Wire {
         void send(byte[] packet) throws IOException;
         void play(byte[] voice, VoiceCodec codec);
+        default void endPttPlayback() {}
         byte[] takeVoice(VoiceCodec codec);
         void stateChanged(State state);
         default void setBandwidth(int bandwidthHz) throws IOException {}
@@ -491,7 +492,7 @@ public final class CallLink {
                 }
                 ++sequence;
                 sendVoice(pttVoiceType(pttTxCodec), sequence, pttTxCodec);
-                nextSend = now + pttSlotMs();
+                nextSend = now + pttSlotMs(pttTxCodec);
             }
         } else if (pttPhase == PttPhase.IDLE) {
             if (pttEndRetries > 0 && now >= pttEndRetryAt) {
@@ -556,8 +557,8 @@ public final class CallLink {
         return flags;
     }
 
-    private int pttSlotMs() {
-        switch (pttTxCodec) {
+    static int pttSlotMs(VoiceCodec codec) {
+        switch (codec) {
             case OPUS_HQ: return PTT_OPUS_HQ_SLOT_MS;
             case OPUS: return PTT_OPUS_SLOT_MS;
             case HIGH: return PTT_SLOT_MS;
@@ -816,6 +817,7 @@ public final class CallLink {
         pttLastRxAt = now;
         if (end) {
             if (size > 0) play(bytes, packetCodec);
+            wire.endPttPlayback();
             setPttPhase(PttPhase.IDLE);
             if (pttRequested) startPttTalk(now);
         } else {

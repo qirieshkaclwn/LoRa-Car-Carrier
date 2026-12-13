@@ -149,6 +149,9 @@ public class AppWorker extends Thread {
                     Log.i(TAG, "PLAY codec=" + codec + " len=" + voice.length);
                     callAudio.play(voice, codec);
                 }
+                @Override public void endPttPlayback() {
+                    callAudio.endPttPlayback();
+                }
                 @Override public byte[] takeVoice(CallLink.VoiceCodec codec) {
                     return callAudio.takeVoice(codec);
                 }
